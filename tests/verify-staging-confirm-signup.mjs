@@ -84,6 +84,7 @@ function createVmHarness({
   url,
   framed = false,
   throwOnReplaceState = false,
+  enableNavigationApi = false,
   scriptTransform = (s) => s,
   fetchHandler,
 }) {
@@ -100,13 +101,24 @@ function createVmHarness({
   const fetchCalls = [];
   const replaceStateCalls = [];
   const windowListeners = new Map();
+  const navigationListeners = new Map();
 
+  let locHref = parsedUrl.href;
+  const locOrigin = parsedUrl.origin;
+  let locPathname = parsedUrl.pathname;
+  let locSearch = parsedUrl.search;
+  let locHash = parsedUrl.hash;
+  let historyLength = 1;
+
+  const emitNavigationApiEvent = () => {
+    if (!enableNavigationApi) return;
+    for (const fn of navigationListeners.get('navigate') || []) {
+      fn({ type: 'navigate' });
+    }
+  };
+
+  // Native WebIDL [LegacyUnforgeable] Location emulation: non-configurable getters
   const locationObj = {
-    href: parsedUrl.href,
-    origin: parsedUrl.origin,
-    pathname: parsedUrl.pathname,
-    search: parsedUrl.search,
-    hash: parsedUrl.hash,
     assign() {
       throw new Error('FORBIDDEN: window.location.assign called');
     },
@@ -114,18 +126,38 @@ function createVmHarness({
       throw new Error('FORBIDDEN: window.location.replace called');
     },
   };
+  Object.defineProperties(locationObj, {
+    href: { configurable: false, enumerable: true, get: () => locHref },
+    origin: { configurable: false, enumerable: true, get: () => locOrigin },
+    pathname: { configurable: false, enumerable: true, get: () => locPathname },
+    search: { configurable: false, enumerable: true, get: () => locSearch },
+    hash: { configurable: false, enumerable: true, get: () => locHash },
+  });
 
   const historyObj = {
+    get length() {
+      return historyLength;
+    },
+    pushState(state, title, newUrl) {
+      const resolved = new URL(newUrl, locOrigin);
+      locPathname = resolved.pathname;
+      locSearch = resolved.search;
+      locHash = resolved.hash;
+      locHref = resolved.href;
+      historyLength += 1;
+      emitNavigationApiEvent();
+    },
     replaceState(state, title, newUrl) {
       if (throwOnReplaceState) {
         throw new Error('Simulated SecurityError in replaceState');
       }
       replaceStateCalls.push({ state, title, newUrl });
-      const resolved = new URL(newUrl, locationObj.origin);
-      locationObj.pathname = resolved.pathname;
-      locationObj.search = resolved.search;
-      locationObj.hash = resolved.hash;
-      locationObj.href = resolved.href;
+      const resolved = new URL(newUrl, locOrigin);
+      locPathname = resolved.pathname;
+      locSearch = resolved.search;
+      locHash = resolved.hash;
+      locHref = resolved.href;
+      emitNavigationApiEvent();
     },
   };
 
@@ -156,6 +188,16 @@ function createVmHarness({
     location: locationObj,
     history: historyObj,
     document: documentObj,
+    ...(enableNavigationApi
+      ? {
+          navigation: {
+            addEventListener(type, fn) {
+              if (!navigationListeners.has(type)) navigationListeners.set(type, []);
+              navigationListeners.get(type).push(fn);
+            },
+          },
+        }
+      : {}),
     addEventListener(type, fn) {
       if (!windowListeners.has(type)) windowListeners.set(type, []);
       windowListeners.get(type).push(fn);
@@ -213,13 +255,30 @@ function createVmHarness({
     filename: 'staging/confirm-signup.html',
   });
 
-  const applyFragmentMutation = (newFragment, stripEmptyHash = false) => {
-    const oldURL = locationObj.href;
+  // HTML-standard fragment mutation: location.hash = '' leaves trailing '#' unless history.replaceState strips '#'
+  const applyFragmentMutation = (
+    newFragment,
+    { stripEmptyHash = false, replace = false, rawInternalRestore = false } = {}
+  ) => {
+    const oldURL = locHref;
     const normalized = newFragment.startsWith('#') ? newFragment : `#${newFragment}`;
-    locationObj.hash = normalized === '#' ? '' : normalized;
-    const suffix = stripEmptyHash && normalized === '#' ? '' : normalized;
-    locationObj.href = `${locationObj.origin}${locationObj.pathname}${locationObj.search}${suffix}`;
-    return { type: 'hashchange', oldURL, newURL: locationObj.href };
+    if (stripEmptyHash && normalized === '#') {
+      if (rawInternalRestore) {
+        locHash = '';
+        locHref = `${locOrigin}${locPathname}${locSearch}`;
+        emitNavigationApiEvent();
+      } else {
+        windowObj.history.replaceState(null, documentObj.title, locPathname);
+      }
+      return { type: 'hashchange', oldURL, newURL: locHref };
+    }
+    locHash = normalized === '#' ? '' : normalized;
+    locHref = `${locOrigin}${locPathname}${locSearch}${normalized}`;
+    if (!replace) {
+      historyLength += 1;
+    }
+    emitNavigationApiEvent();
+    return { type: 'hashchange', oldURL, newURL: locHref };
   };
 
   return {
@@ -229,23 +288,21 @@ function createVmHarness({
     locationObj,
     windowObj,
     changeFragment(newFragment) {
-      const ev = applyFragmentMutation(newFragment, false);
+      const ev = applyFragmentMutation(newFragment);
       for (const fn of windowListeners.get('hashchange') || []) {
         fn(ev);
       }
     },
-    mutateFragmentWithoutDispatch(newFragment, { stripEmptyHash = false } = {}) {
-      const ev = applyFragmentMutation(newFragment, stripEmptyHash);
+    mutateFragmentWithoutDispatch(newFragment, opts = {}) {
+      const ev = applyFragmentMutation(newFragment, opts);
       return () => {
         for (const fn of windowListeners.get('hashchange') || []) {
           fn(ev);
         }
       };
     },
-    queueFragments(fragmentsArray, { stripEmptyHash = false } = {}) {
-      const queuedEvents = fragmentsArray.map((frag) =>
-        applyFragmentMutation(frag, stripEmptyHash)
-      );
+    queueFragments(fragmentsArray, opts = {}) {
+      const queuedEvents = fragmentsArray.map((frag) => applyFragmentMutation(frag, opts));
       for (const ev of queuedEvents) {
         for (const fn of windowListeners.get('hashchange') || []) {
           fn(ev);
@@ -253,7 +310,7 @@ function createVmHarness({
       }
     },
     triggerPopState(newFragment = '#back_entry') {
-      applyFragmentMutation(newFragment, false);
+      applyFragmentMutation(newFragment, { replace: true });
       for (const fn of windowListeners.get('popstate') || []) {
         fn({ type: 'popstate' });
       }
@@ -1002,14 +1059,21 @@ await runTest('5b. [Codex F-02 - Microtask before hashchange macrotask] Promise 
     assert.deepEqual(logoutHeaders, [`Bearer ${jwtIssuedByVerify}`]);
   }
 
-  // 3. [Codex Cycle 1 F-01 Exact Reproducer]: Mutate fragment AND restore clean URL BEFORE dispatching hashchange
-  //    while GET /auth/v1/user (and POST /auth/v1/verify) is pending -> confirmedPanel NEVER appears!
-  {
+  // 3. [F-01 Non-configurable Location + constant history.length + reverted URL before hashchange]:
+  //    Tested BOTH in iOS Safari <= 26.1 mode (no window.navigation, HTML-standard history.replaceState or trailing '#')
+  //    AND in Chromium/Safari >= 26.2 mode (enableNavigationApi: true with raw internal fragment replacement)
+  for (const scenario of [
+    { name: 'ios_safari_history_replace', enableNavigationApi: false, stripEmptyHash: true, rawInternalRestore: false },
+    { name: 'ios_safari_location_hash_empty', enableNavigationApi: false, stripEmptyHash: false, rawInternalRestore: false },
+    { name: 'navigation_api_raw_replace', enableNavigationApi: true, stripEmptyHash: true, rawInternalRestore: true },
+  ]) {
     const revertedUserGate = createDeferred();
     const revertedLogoutHeaders = [];
+    const scenarioJwt = makeValidStagingJwt({ sub: subVerify, jti: `rev_${scenario.name}` });
 
     const hReverted = createVmHarness({
-      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwtIssuedByVerify}&refresh_token=rt_reverted&type=signup`,
+      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${scenarioJwt}&refresh_token=rt_reverted&type=signup`,
+      enableNavigationApi: scenario.enableNavigationApi,
       fetchHandler: async (url, opts) => {
         if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
           return revertedUserGate.promise;
@@ -1022,19 +1086,18 @@ await runTest('5b. [Codex F-02 - Microtask before hashchange macrotask] Promise 
       },
     });
     await flushMicrotasks(2);
-    assert.equal(
-      hReverted.locationObj.href,
-      'https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html'
-    );
+    assert.equal(Object.getOwnPropertyDescriptor(hReverted.locationObj, 'href').configurable, false);
+    assert.equal(Object.getOwnPropertyDescriptor(hReverted.locationObj, 'hash').configurable, false);
+    assert.equal(hReverted.windowObj.history.length, 1);
 
-    // Change fragment AND restore clean URL BEFORE firing queued hashchange events
-    const dispatch1 = hReverted.mutateFragmentWithoutDispatch('#other_fragment');
-    const dispatch2 = hReverted.mutateFragmentWithoutDispatch('', { stripEmptyHash: true });
-    assert.equal(
-      hReverted.locationObj.href,
-      'https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html'
-    );
-    assert.equal(hReverted.locationObj.hash, '');
+    // Change fragment with replace: true (constant history.length === 1) AND restore BEFORE firing hashchange
+    const dispatch1 = hReverted.mutateFragmentWithoutDispatch('#other_fragment', { replace: true });
+    const dispatch2 = hReverted.mutateFragmentWithoutDispatch('', {
+      replace: true,
+      stripEmptyHash: scenario.stripEmptyHash,
+      rawInternalRestore: scenario.rawInternalRestore,
+    });
+    assert.equal(hReverted.windowObj.history.length, 1);
 
     // Resolve GET /auth/v1/user 200 OK BEFORE hashchange events are delivered
     revertedUserGate.resolve(
@@ -1050,30 +1113,29 @@ await runTest('5b. [Codex F-02 - Microtask before hashchange macrotask] Promise 
     assert.equal(hReverted.elements.confirmedPanel.style.display, 'none');
     await flushMicrotasks(6);
 
-    // Must ALREADY be invalidated with 0 false success and 1 session logout BEFORE hashchange fires
-    assert.equal(hReverted.elements.confirmedPanel.style.display, 'none');
+    assert.equal(hReverted.elements.confirmedPanel.style.display, 'none', `Failed in ${scenario.name}`);
     assert.match(hReverted.elements.alertBox.className, /alert-error/);
     assert.equal(
       hReverted.elements.alertBox.textContent.includes('Correo electrónico confirmado con éxito'),
       false
     );
-    assert.deepEqual(revertedLogoutHeaders, [`Bearer ${jwtIssuedByVerify}`]);
+    assert.deepEqual(revertedLogoutHeaders, [`Bearer ${scenarioJwt}`]);
 
     dispatch1();
     dispatch2();
     await flushMicrotasks(4);
     assert.equal(hReverted.elements.confirmedPanel.style.display, 'none');
-    assert.match(hReverted.elements.alertBox.className, /alert-error/);
-    assert.deepEqual(revertedLogoutHeaders, [`Bearer ${jwtIssuedByVerify}`]);
+    assert.deepEqual(revertedLogoutHeaders, [`Bearer ${scenarioJwt}`]);
   }
 
-  // 4. Same reverted-URL race while POST /auth/v1/verify is pending
+  // 4. Same reverted-URL race while POST /auth/v1/verify is pending (non-configurable Location, no Navigation API)
   {
     const revertedVerifyGate = createDeferred();
     const revertedVerifyLogouts = [];
 
     const hRevertedVerify = createVmHarness({
       url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html?token_hash=${hashA}&type=signup`,
+      enableNavigationApi: false,
       fetchHandler: async (url, opts) => {
         if (url === `${STAGING_ORIGIN}/auth/v1/verify`) {
           return revertedVerifyGate.promise;
@@ -1089,8 +1151,11 @@ await runTest('5b. [Codex F-02 - Microtask before hashchange macrotask] Promise 
     const pClick = hRevertedVerify.elements.confirmBtn.click();
     await flushMicrotasks(2);
 
-    const d1 = hRevertedVerify.mutateFragmentWithoutDispatch('#temp_nav');
-    const d2 = hRevertedVerify.mutateFragmentWithoutDispatch('', { stripEmptyHash: true });
+    const d1 = hRevertedVerify.mutateFragmentWithoutDispatch('#temp_nav', { replace: true });
+    const d2 = hRevertedVerify.mutateFragmentWithoutDispatch('', {
+      replace: true,
+      stripEmptyHash: true,
+    });
     revertedVerifyGate.resolve(
       jsonResponse(200, {
         access_token: jwtIssuedByVerify,
@@ -1465,30 +1530,81 @@ await runTest('9. Duplicate, contradictory, wrong-type, or query-exposed credent
   }
 });
 
-await runTest('10. Forged signature (401) and mismatched user.id !== sub fail closed terminally', async () => {
-  const jwt = makeValidStagingJwt({ sub: 'expected-sub-123' });
-
+await runTest('10. Terminal /user rejections (401 bad_jwt, 403 user_banned, mismatched user.id !== sub) fail closed & revoke accepted session ONCE', async () => {
+  // 401 bad_jwt
+  const jwt401 = makeValidStagingJwt({ sub: 'expected-sub-401', jti: 'jti_401' });
+  const logouts401 = [];
   const h401 = createVmHarness({
-    url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwt}&type=signup`,
-    fetchHandler: async () => jsonResponse(401, { code: 'bad_jwt' }),
+    url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwt401}&type=signup`,
+    fetchHandler: async (url, opts) => {
+      if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
+        return jsonResponse(401, { code: 'bad_jwt' });
+      }
+      if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+        logouts401.push(opts.headers.Authorization);
+        return jsonResponse(204, {});
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
   });
   await flushMicrotasks();
   assert.equal(h401.elements.confirmedPanel.style.display, 'none');
   assert.equal(h401.elements.retryPanel.style.display, 'none');
+  assert.deepEqual(logouts401, [`Bearer ${jwt401}`]);
 
+  // [Codex Cycle 2 F-02] 403 user_banned on implicit #access_token + refresh_token -> fails closed & sends EXACTLY 1 POST /logout
+  const jwt403 = makeValidStagingJwt({ sub: 'expected-sub-403', jti: 'jti_403' });
+  const logouts403 = [];
+  const h403 = createVmHarness({
+    url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwt403}&refresh_token=rt_banned_1&token_type=bearer&type=signup`,
+    fetchHandler: async (url, opts) => {
+      if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
+        return jsonResponse(403, { error_code: 'user_banned' });
+      }
+      if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+        logouts403.push(opts.headers.Authorization);
+        return jsonResponse(204, {});
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+  await flushMicrotasks();
+  assert.equal(h403.elements.confirmedPanel.style.display, 'none');
+  assert.equal(h403.elements.retryPanel.style.display, 'none');
+  assert.match(h403.elements.alertBox.className, /alert-error/);
+  assert.deepEqual(logouts403, [`Bearer ${jwt403}`]);
+
+  // Subsequent hashchange or pagehide after terminal 403 must NOT send a 2nd POST /logout
+  h403.changeFragment('#error=access_denied');
+  h403.triggerPageHide();
+  await flushMicrotasks();
+  assert.deepEqual(logouts403, [`Bearer ${jwt403}`]);
+
+  // 200 with mismatched user.id !== sub -> fails closed & sends EXACTLY 1 POST /logout
+  const jwtMismatch = makeValidStagingJwt({ sub: 'expected-sub-123', jti: 'jti_mismatch' });
+  const logoutsMismatch = [];
   const hSubMismatch = createVmHarness({
-    url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwt}&type=signup`,
-    fetchHandler: async () =>
-      jsonResponse(200, {
-        id: 'other-sub-999',
-        aud: 'authenticated',
-        role: 'authenticated',
-        email_confirmed_at: '2026-12-04T08:07:00Z',
-      }),
+    url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwtMismatch}&type=signup`,
+    fetchHandler: async (url, opts) => {
+      if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
+        return jsonResponse(200, {
+          id: 'other-sub-999',
+          aud: 'authenticated',
+          role: 'authenticated',
+          email_confirmed_at: '2026-12-04T08:07:00Z',
+        });
+      }
+      if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+        logoutsMismatch.push(opts.headers.Authorization);
+        return jsonResponse(204, {});
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
   });
   await flushMicrotasks();
   assert.equal(hSubMismatch.elements.confirmedPanel.style.display, 'none');
   assert.match(hSubMismatch.elements.alertBox.className, /alert-error/);
+  assert.deepEqual(logoutsMismatch, [`Bearer ${jwtMismatch}`]);
 });
 
 await runTest('11. Scanner-safe ?token_hash and #token_hash: 0 network calls on open, singleflight redeem, retry on 429 & fallback GET /user with email_confirmed_at', async () => {

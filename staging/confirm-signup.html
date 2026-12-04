@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ZQ2wbCI9cm2uRsSAE2leI8l+YfJrxuFBSWoRCZoGMhA='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-+gvEXp+6Qi7/ZuhQ9QicxTrqbJRvKYCpbcq0O7DRWrw='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
   <title>Mi Cartera Financiera (ENTORNO STAGING) — Confirmación de Registro</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
@@ -121,7 +121,6 @@
       let activeAccessToken = null;
       let expectedUserId = null;
       let pendingTokenHash = null;
-      let sessionIssuedByVerify = false;
       let isScrubbingLocation = false;
       let expectedCurrentHref = '';
       let initialHistoryLength = null;
@@ -284,56 +283,6 @@
         return true;
       }
 
-      function installMonotonicPropertyTrap(target, prop) {
-        if (!target) return;
-        try {
-          let owner = target;
-          let desc = null;
-          while (owner && owner !== Object.prototype) {
-            desc = Object.getOwnPropertyDescriptor(owner, prop);
-            if (desc) break;
-            owner = Object.getPrototypeOf(owner);
-          }
-          if (!desc || !desc.configurable) return;
-          if (typeof desc.get === 'function' || typeof desc.set === 'function') {
-            if (typeof desc.set !== 'function') return;
-            const origGet = desc.get;
-            const origSet = desc.set;
-            Object.defineProperty(owner, prop, {
-              configurable: true,
-              enumerable: Boolean(desc.enumerable),
-              get: origGet
-                ? function () {
-                    return origGet.call(this);
-                  }
-                : undefined,
-              set: function (val) {
-                if (!isScrubbingLocation) {
-                  externalUrlTransitionDetected = true;
-                }
-                return origSet.call(this, val);
-              }
-            });
-            return;
-          }
-          if (!desc.writable) return;
-          let currentVal = desc.value;
-          Object.defineProperty(target, prop, {
-            configurable: true,
-            enumerable: Boolean(desc.enumerable),
-            get: function () {
-              return currentVal;
-            },
-            set: function (val) {
-              if (!isScrubbingLocation) {
-                externalUrlTransitionDetected = true;
-              }
-              currentVal = val;
-            }
-          });
-        } catch (_err) {}
-      }
-
       function installMonotonicHistoryMethodTrap(historyTarget, methodName) {
         if (!historyTarget) return;
         try {
@@ -348,6 +297,13 @@
         } catch (_err) {}
       }
 
+      // Compatibilidad móvil verificable: window.navigation (Navigation API) se usa de forma
+      // oportunista cuando está disponible, pero NO se exige en modo fail-closed porque no existe
+      // en iOS Safari <= 26.1 ni en Firefox móvil. En motores sin Navigation API, la combinación
+      // de CSP estricta (script-src por hash exacto, sin scripts de terceros), el estándar HTML §7.4.2
+      // (quitar '#' sin history.replaceState recarga el documento o conserva '#' en location.href),
+      // la intercepción de history.pushState/replaceState, history.length y yieldMacrotask() cubre
+      // las navegaciones reales sin romper iPhones reales.
       function installMonotonicUrlTransitionTraps() {
         if (window.navigation && typeof window.navigation.addEventListener === 'function') {
           try {
@@ -361,11 +317,6 @@
         if (window.history) {
           installMonotonicHistoryMethodTrap(window.history, 'pushState');
           installMonotonicHistoryMethodTrap(window.history, 'replaceState');
-        }
-        if (window.location) {
-          installMonotonicPropertyTrap(window.location, 'href');
-          installMonotonicPropertyTrap(window.location, 'hash');
-          installMonotonicPropertyTrap(window.location, 'search');
         }
       }
 
@@ -418,7 +369,6 @@
         }
         const token = activeAccessToken;
         activeAccessToken = null;
-        sessionIssuedByVerify = false;
         return token;
       }
 
@@ -426,7 +376,6 @@
         activeAccessToken = null;
         expectedUserId = null;
         pendingTokenHash = null;
-        sessionIssuedByVerify = false;
       }
 
       function beginNewLinkGeneration() {
@@ -522,9 +471,13 @@
 
       function rejectTerminal(gen, msg) {
         if (!isCurrentGeneration(gen)) return;
+        const abandonedToken = consumeOwnedSessionToken();
         clearCredentialsInMemory();
         resetInteractivePanels();
         renderAlertElement(msg || INVALID_LINK_MESSAGE, 'error');
+        if (abandonedToken) {
+          void revokeSessionBestEffort(abandonedToken);
+        }
       }
 
       function decodeBase64UrlJson(segment) {
@@ -789,7 +742,6 @@
             const mapped = mapUserVerificationFailure(resp.status, userData);
             return {
               outcome: mapped.terminal ? 'terminal_error' : 'transient_error',
-              sessionVerifiedLive: false,
               message: mapped.message
             };
           }
@@ -797,7 +749,6 @@
           if (!isConfirmedStagingUser(userData, expectedSub)) {
             return {
               outcome: 'terminal_error',
-              sessionVerifiedLive: true,
               message:
                 'No se pudo confirmar la verificación del correo en STAGING. Si aún no completaste el registro, solicita un nuevo enlace desde la aplicación.'
             };
@@ -876,11 +827,7 @@
 
         const rechecked = parsePlausibleSignupJwtForOrigin(activeAccessToken);
         if (!rechecked || rechecked.sub !== expectedUserId) {
-          const expiredOwnedToken = consumeOwnedSessionToken();
           rejectTerminal(gen, INVALID_LINK_MESSAGE);
-          if (expiredOwnedToken) {
-            await revokeSessionBestEffort(expiredOwnedToken);
-          }
           return;
         }
 
@@ -917,14 +864,7 @@
             showAlert(gen, result.message, 'error');
             return;
           }
-          const terminalOwnedToken =
-            result.sessionVerifiedLive || sessionIssuedByVerify
-              ? consumeOwnedSessionToken()
-              : null;
           rejectTerminal(gen, result.message);
-          if (terminalOwnedToken) {
-            await revokeSessionBestEffort(terminalOwnedToken);
-          }
         } finally {
           if (busyGeneration === gen) {
             busyGeneration = 0;
@@ -1014,11 +954,11 @@
 
           if (verifyData && verifyData.user != null) {
             if (!isConfirmedStagingUser(verifyData.user, parsedJwt.sub)) {
+              activeAccessToken = parsedJwt.token;
               rejectTerminal(
                 gen,
                 'No se pudo confirmar la verificación del correo en STAGING. Solicita un nuevo enlace desde la aplicación.'
               );
-              await revokeSessionBestEffort(parsedJwt.token);
               return;
             }
             await finalizeConfirmationSuccess(gen, parsedJwt.token);
@@ -1027,7 +967,6 @@
 
           activeAccessToken = parsedJwt.token;
           expectedUserId = parsedJwt.sub;
-          sessionIssuedByVerify = true;
           const userCheck = await fetchAndVerifyUserWithToken(gen, parsedJwt.token, parsedJwt.sub);
           reconcilePendingLocationChange();
           await yieldMacrotask();
@@ -1049,11 +988,7 @@
             showAlert(gen, userCheck.message, 'error');
             return;
           }
-          const terminalOwnedToken = consumeOwnedSessionToken();
           rejectTerminal(gen, userCheck.message);
-          if (terminalOwnedToken) {
-            await revokeSessionBestEffort(terminalOwnedToken);
-          }
         } finally {
           if (busyGeneration === gen) {
             busyGeneration = 0;
