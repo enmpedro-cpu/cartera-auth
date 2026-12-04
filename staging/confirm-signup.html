@@ -1,0 +1,1315 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex, nofollow">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-825WbWiFa8JkGCgwo5FuKa/ocNRUeRIW3fb8TqUaLo4='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
+  <title>Mi Cartera Financiera (ENTORNO STAGING) — Confirmación de Registro</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    body { background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 20px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 32px; width: 100%; max-width: 440px; box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.5); }
+    .header { text-align: center; margin-bottom: 24px; }
+    .env-badge { display: inline-block; padding: 4px 10px; margin-bottom: 14px; border-radius: 999px; background: rgba(245, 158, 11, 0.16); border: 1px solid #f59e0b; color: #fbbf24; font-size: 11px; font-weight: 800; letter-spacing: 0.9px; }
+    .logo { font-size: 40px; margin-bottom: 12px; }
+    h1 { font-size: 22px; font-weight: 700; color: #f8fafc; margin-bottom: 8px; }
+    p { font-size: 14px; color: #94a3b8; line-height: 1.5; }
+    .panel { display: none; margin-top: 8px; }
+    .panel-copy { font-size: 14px; color: #cbd5e1; line-height: 1.55; margin-bottom: 16px; }
+    .steps-box { background: #0f172a; border: 1px solid #334155; border-radius: 12px; padding: 16px; margin-top: 6px; }
+    .steps-title { font-size: 13px; font-weight: 700; color: #f8fafc; margin-bottom: 10px; }
+    .steps-list { list-style: none; display: flex; flex-direction: column; gap: 10px; }
+    .steps-list li { font-size: 13px; color: #cbd5e1; line-height: 1.5; }
+    .app-pill { font-weight: 700; color: #fbbf24; }
+    .btn { width: 100%; min-height: 44px; padding: 12px; background: #0284c7; border: none; border-radius: 8px; color: #ffffff; font-size: 15px; font-weight: 600; cursor: pointer; transition: background 0.2s; }
+    .btn:hover { background: #0369a1; }
+    .btn:disabled { background: #475569; cursor: not-allowed; }
+    .alert { padding: 12px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 18px; display: none; line-height: 1.5; white-space: pre-line; word-break: break-word; }
+    .alert-noscript { display: block; }
+    .alert-info { background: rgba(56, 189, 248, 0.14); border: 1px solid #38bdf8; color: #bae6fd; }
+    .alert-error { background: rgba(239, 68, 68, 0.15); border: 1px solid #ef4444; color: #fca5a5; }
+    .alert-success { background: rgba(34, 197, 94, 0.15); border: 1px solid #22c55e; color: #86efac; }
+    .footer { text-align: center; margin-top: 24px; font-size: 12px; color: #64748b; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="header">
+      <div class="env-badge" id="envBadge" role="status" aria-label="Entorno Staging">ENTORNO STAGING</div>
+      <div class="logo" aria-hidden="true">✉️</div>
+      <h1>Confirmación de Registro</h1>
+      <p>Verificación segura de correo electrónico para tu cuenta de pruebas en Mi Cartera Financiera (STAGING).</p>
+    </div>
+
+    <noscript>
+      <div class="alert alert-error alert-noscript">Se requiere JavaScript para verificar la confirmación de registro de forma segura.</div>
+    </noscript>
+
+    <div id="alertBox" class="alert" role="alert" aria-live="polite"></div>
+
+    <div id="confirmActionPanel" class="panel">
+      <p class="panel-copy">Pulsa el botón inferior para completar la confirmación de tu dirección de correo electrónico en STAGING.</p>
+      <button type="button" id="confirmBtn" class="btn" disabled>Confirmar correo electrónico</button>
+    </div>
+
+    <div id="retryPanel" class="panel">
+      <button type="button" id="retryBtn" class="btn" disabled>Reintentar verificación</button>
+    </div>
+
+    <div id="confirmedPanel" class="panel">
+      <div class="steps-box">
+        <div class="steps-title">Cómo continuar en la aplicación:</div>
+        <ol class="steps-list">
+          <li>1. Ya puedes cerrar esta pestaña del navegador de forma segura.</li>
+          <li>2. Abre <span class="app-pill">App Financiera (STG)</span> en tu dispositivo.</li>
+          <li>3. Inicia sesión con tu correo electrónico y la contraseña que definiste al crear la cuenta.</li>
+        </ol>
+      </div>
+    </div>
+
+    <div class="footer">
+      🔒 ENTORNO STAGING · Supabase Auth · Aislamiento estricto frente a Producción
+    </div>
+  </div>
+
+  <script>
+    'use strict';
+    (function () {
+      // Destino exclusivo de STAGING: sin overrides dinámicos ni referencias a otros entornos.
+      const SUPABASE_ORIGIN = 'https://tkokxbriesuclbxnjtbh.supabase.co';
+      const EXPECTED_ISSUER = SUPABASE_ORIGIN + '/auth/v1';
+      const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_Xgpe84oEllQIINvkULj5-Q_wg4wJ3Am';
+      const REQUEST_TIMEOUT_MS = 15000;
+      const LOGOUT_TIMEOUT_MS = 5000;
+      const BASE64URL_SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
+      const TOKEN_HASH_RE = /^[A-Za-z0-9_-]{20,128}$/;
+      const ISO_TIMESTAMP_RE =
+        /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(\.\d+)?(?:Z|([+-])(\d{2})(?::?(\d{2}))?)$/i;
+      const SHA256_K = new Uint32Array([
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+      ]);
+
+      const INVALID_LINK_MESSAGE =
+        'Enlace de confirmación no válido o expirado. Si ya confirmaste tu correo, abre App Financiera (STG) e inicia sesión; en caso contrario, solicita de nuevo el registro desde la aplicación.';
+      const SUBSEQUENT_NAVIGATION_MESSAGE =
+        'El enlace de esta pestaña cambió y, por seguridad, la verificación anterior se ha cancelado. Si necesitas confirmar un nuevo enlace, ábrelo en una pestaña nueva; si ya confirmaste tu correo, abre App Financiera (STG) e inicia sesión.';
+      const SCRUB_FAILED_MESSAGE =
+        'Por seguridad, este navegador no permitió limpiar las credenciales de la barra de direcciones. Abre el enlace de confirmación en el navegador predeterminado del dispositivo.';
+      const PAGE_LEAVE_INVALIDATED_MESSAGE =
+        'Por seguridad, la verificación pendiente se canceló al abandonar esta página y las credenciales temporales fueron eliminadas. Si aún necesitas confirmar tu correo, vuelve a abrir el enlace desde tu mensaje o inicia sesión en App Financiera (STG) si ya lo confirmaste.';
+
+      const alertBox = document.getElementById('alertBox');
+      const confirmActionPanel = document.getElementById('confirmActionPanel');
+      const confirmBtn = document.getElementById('confirmBtn');
+      const retryPanel = document.getElementById('retryPanel');
+      const retryBtn = document.getElementById('retryBtn');
+      const confirmedPanel = document.getElementById('confirmedPanel');
+
+      // Procesamiento exclusivo de un único enlace por carga del documento.
+      let currentGeneration = 0;
+      let busyGeneration = 0;
+      let activeRequestController = null;
+      const inFlightLogoutControllers = new Map();
+      const dispatchedLogoutFingerprints = new Set();
+      let activeAccessToken = null;
+      let expectedUserId = null;
+      let pendingTokenHash = null;
+      let isScrubbingLocation = false;
+      let expectedCurrentHref = '';
+      let initialHistoryLength = null;
+      let inObservedPushStateDepth = 0;
+      let externalUrlTransitionDetected = false;
+      let navigationInvalidated = false;
+      let hasTerminalOutcome = false;
+
+      // Huella SHA-256 síncrona para deduplicar revocaciones sin retener el JWT en claro.
+      function sha256Hex(input) {
+        const bytes = [];
+        for (let i = 0; i < input.length; i += 1) {
+          let code = input.charCodeAt(i);
+          if (code < 0x80) {
+            bytes.push(code);
+          } else if (code < 0x800) {
+            bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+          } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < input.length) {
+            const low = input.charCodeAt(i + 1);
+            if (low >= 0xdc00 && low <= 0xdfff) {
+              code = 0x10000 + (((code & 0x3ff) << 10) | (low & 0x3ff));
+              i += 1;
+              bytes.push(
+                0xf0 | (code >> 18),
+                0x80 | ((code >> 12) & 0x3f),
+                0x80 | ((code >> 6) & 0x3f),
+                0x80 | (code & 0x3f)
+              );
+            } else {
+              bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+            }
+          } else {
+            bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+          }
+        }
+
+        const bitLen = bytes.length * 8;
+        bytes.push(0x80);
+        while (bytes.length % 64 !== 56) {
+          bytes.push(0);
+        }
+        const hiBits = Math.floor(bitLen / 0x100000000);
+        const loBits = bitLen >>> 0;
+        bytes.push(
+          (hiBits >>> 24) & 0xff,
+          (hiBits >>> 16) & 0xff,
+          (hiBits >>> 8) & 0xff,
+          hiBits & 0xff,
+          (loBits >>> 24) & 0xff,
+          (loBits >>> 16) & 0xff,
+          (loBits >>> 8) & 0xff,
+          loBits & 0xff
+        );
+
+        let h0 = 0x6a09e667;
+        let h1 = 0xbb67ae85;
+        let h2 = 0x3c6ef372;
+        let h3 = 0xa54ff53a;
+        let h4 = 0x510e527f;
+        let h5 = 0x9b05688c;
+        let h6 = 0x1f83d9ab;
+        let h7 = 0x5be0cd19;
+        const w = new Uint32Array(64);
+
+        for (let offset = 0; offset < bytes.length; offset += 64) {
+          for (let i = 0; i < 16; i += 1) {
+            const j = offset + i * 4;
+            w[i] =
+              ((bytes[j] << 24) | (bytes[j + 1] << 16) | (bytes[j + 2] << 8) | bytes[j + 3]) >>> 0;
+          }
+          for (let i = 16; i < 64; i += 1) {
+            const v1 = w[i - 15];
+            const s0 = (((v1 >>> 7) | (v1 << 25)) ^ ((v1 >>> 18) | (v1 << 14)) ^ (v1 >>> 3)) >>> 0;
+            const v2 = w[i - 2];
+            const s1 = (((v2 >>> 17) | (v2 << 15)) ^ ((v2 >>> 19) | (v2 << 13)) ^ (v2 >>> 10)) >>> 0;
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+          }
+
+          let a = h0;
+          let b = h1;
+          let c = h2;
+          let d = h3;
+          let e = h4;
+          let f = h5;
+          let g = h6;
+          let h = h7;
+          for (let i = 0; i < 64; i += 1) {
+            const sum1 =
+              (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) >>> 0;
+            const ch = ((e & f) ^ (~e & g)) >>> 0;
+            const temp1 = (h + sum1 + ch + SHA256_K[i] + w[i]) >>> 0;
+            const sum0 =
+              (((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) >>> 0;
+            const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+            const temp2 = (sum0 + maj) >>> 0;
+
+            h = g;
+            g = f;
+            f = e;
+            e = (d + temp1) >>> 0;
+            d = c;
+            c = b;
+            b = a;
+            a = (temp1 + temp2) >>> 0;
+          }
+
+          h0 = (h0 + a) >>> 0;
+          h1 = (h1 + b) >>> 0;
+          h2 = (h2 + c) >>> 0;
+          h3 = (h3 + d) >>> 0;
+          h4 = (h4 + e) >>> 0;
+          h5 = (h5 + f) >>> 0;
+          h6 = (h6 + g) >>> 0;
+          h7 = (h7 + h) >>> 0;
+        }
+
+        return [h0, h1, h2, h3, h4, h5, h6, h7]
+          .map(function (v) {
+            return v.toString(16).padStart(8, '0');
+          })
+          .join('');
+      }
+
+      function hasDispatchedLogout(fingerprint) {
+        return (
+          dispatchedLogoutFingerprints.has(fingerprint) ||
+          inFlightLogoutControllers.has(fingerprint)
+        );
+      }
+
+      function recordDispatchedLogoutFingerprint(fingerprint) {
+        dispatchedLogoutFingerprints.add(fingerprint);
+      }
+
+      function isLocationClean() {
+        const href = typeof window.location.href === 'string' ? window.location.href : '';
+        return (
+          !window.location.hash &&
+          !window.location.search &&
+          href.indexOf('#') === -1 &&
+          href.indexOf('?') === -1
+        );
+      }
+
+      function scrubLocationBar() {
+        if (!isLocationClean()) {
+          if (window.history && typeof window.history.replaceState === 'function') {
+            isScrubbingLocation = true;
+            try {
+              window.history.replaceState(null, document.title, window.location.pathname);
+            } catch (_err) {
+              // El fallo de limpieza se detecta de forma cerrada mediante isLocationClean() debajo
+            } finally {
+              isScrubbingLocation = false;
+            }
+          }
+        }
+        if (!isLocationClean()) {
+          return false;
+        }
+        expectedCurrentHref = typeof window.location.href === 'string' ? window.location.href : '';
+        return true;
+      }
+
+      function didRealUrlChangeFromExpected() {
+        const currentHref = typeof window.location.href === 'string' ? window.location.href : '';
+        return currentHref !== expectedCurrentHref || !isLocationClean();
+      }
+
+      function installMonotonicHistoryMethodTrap(historyTarget, methodName) {
+        if (!historyTarget) return;
+        try {
+          let owner = historyTarget;
+          while (
+            owner &&
+            owner !== Object.prototype &&
+            !Object.prototype.hasOwnProperty.call(owner, methodName)
+          ) {
+            owner = Object.getPrototypeOf(owner);
+          }
+          const holder = owner && owner !== Object.prototype ? owner : historyTarget;
+          const origFn = holder[methodName];
+          if (typeof origFn !== 'function') return;
+          holder[methodName] = function () {
+            if (isScrubbingLocation) {
+              return origFn.apply(this, arguments);
+            }
+            const hadUrlChangeBefore = didRealUrlChangeFromExpected();
+            const lenBefore =
+              window.history && typeof window.history.length === 'number'
+                ? window.history.length
+                : null;
+            if (methodName === 'pushState') {
+              inObservedPushStateDepth += 1;
+            }
+            let result;
+            try {
+              result = origFn.apply(this, arguments);
+              if (
+                hadUrlChangeBefore ||
+                externalUrlTransitionDetected ||
+                didRealUrlChangeFromExpected()
+              ) {
+                externalUrlTransitionDetected = true;
+                invalidateForSubsequentNavigation();
+              } else if (
+                methodName === 'pushState' &&
+                initialHistoryLength !== null &&
+                lenBefore !== null &&
+                lenBefore === initialHistoryLength &&
+                window.history &&
+                typeof window.history.length === 'number' &&
+                window.history.length >= 1 &&
+                window.history.length === lenBefore + 1
+              ) {
+                initialHistoryLength = window.history.length;
+              }
+            } finally {
+              if (methodName === 'pushState') {
+                inObservedPushStateDepth -= 1;
+              }
+            }
+            reconcilePendingLocationChange();
+            return result;
+          };
+        } catch (_err) {}
+      }
+
+      function isCrossDocumentNavigateEvent(navEvent) {
+        if (!navEvent || typeof navEvent !== 'object') return false;
+        if (navEvent.sameDocument === false) return true;
+        if (navEvent.destination && navEvent.destination.sameDocument === false) return true;
+        return false;
+      }
+
+      // Compatibilidad móvil verificable: window.navigation (Navigation API) se usa de forma
+      // oportunista cuando está disponible, pero NO se exige en modo fail-closed porque no existe
+      // en iOS Safari <= 26.1 ni en Firefox móvil. En motores sin Navigation API, la combinación
+      // de CSP estricta (script-src por hash exacto, sin scripts de terceros), el estándar HTML §7.4.2
+      // (quitar '#' sin history.replaceState recarga el documento o conserva '#' en location.href),
+      // la intercepción activa de history.pushState/replaceState, history.length y yieldMacrotask()
+      // cubre las navegaciones reales sin romper iPhones reales.
+      function installMonotonicUrlTransitionTraps() {
+        if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+          try {
+            window.navigation.addEventListener('currententrychange', function () {
+              if (isScrubbingLocation) return;
+              if (externalUrlTransitionDetected || didRealUrlChangeFromExpected()) {
+                externalUrlTransitionDetected = true;
+                invalidateForSubsequentNavigation();
+              }
+            });
+          } catch (_err) {}
+          try {
+            window.navigation.addEventListener('navigate', function (navEvent) {
+              if (
+                isScrubbingLocation ||
+                isCrossDocumentNavigateEvent(navEvent) ||
+                (navEvent && navEvent.defaultPrevented)
+              ) {
+                return;
+              }
+              const destUrl =
+                navEvent &&
+                navEvent.destination &&
+                typeof navEvent.destination.url === 'string'
+                  ? navEvent.destination.url
+                  : null;
+              const changedAtDispatch =
+                didRealUrlChangeFromExpected() ||
+                (destUrl !== null && destUrl !== expectedCurrentHref);
+              Promise.resolve().then(function () {
+                if (isScrubbingLocation || (navEvent && navEvent.defaultPrevented)) {
+                  return;
+                }
+                if (
+                  changedAtDispatch ||
+                  externalUrlTransitionDetected ||
+                  didRealUrlChangeFromExpected()
+                ) {
+                  externalUrlTransitionDetected = true;
+                  invalidateForSubsequentNavigation();
+                }
+              });
+            });
+          } catch (_err) {}
+        }
+        if (window.history) {
+          installMonotonicHistoryMethodTrap(window.history, 'pushState');
+          installMonotonicHistoryMethodTrap(window.history, 'replaceState');
+        }
+      }
+
+      function hasUnexpectedLocationMutation() {
+        if (isScrubbingLocation) {
+          return false;
+        }
+        if (externalUrlTransitionDetected) {
+          return true;
+        }
+        if (
+          inObservedPushStateDepth === 0 &&
+          initialHistoryLength !== null &&
+          window.history &&
+          typeof window.history.length === 'number' &&
+          window.history.length !== initialHistoryLength
+        ) {
+          return true;
+        }
+        const currentHref = typeof window.location.href === 'string' ? window.location.href : '';
+        if (currentHref !== expectedCurrentHref) {
+          return true;
+        }
+        if (!isLocationClean()) {
+          return true;
+        }
+        return false;
+      }
+
+      function yieldMacrotask() {
+        return new Promise(function (resolve) {
+          setTimeout(resolve, 0);
+        });
+      }
+
+      function abortActiveRequest() {
+        const controller = activeRequestController;
+        activeRequestController = null;
+        if (controller) {
+          try {
+            controller.abort();
+          } catch (_err) {
+            // Ignorar si el controlador ya finalizó
+          }
+        }
+      }
+
+      function consumeOwnedSessionToken() {
+        if (!activeAccessToken) {
+          return null;
+        }
+        const token = activeAccessToken;
+        activeAccessToken = null;
+        return token;
+      }
+
+      function clearCredentialsInMemory() {
+        activeAccessToken = null;
+        expectedUserId = null;
+        pendingTokenHash = null;
+      }
+
+      function beginNewLinkGeneration() {
+        currentGeneration += 1;
+        busyGeneration = 0;
+        abortActiveRequest();
+        clearCredentialsInMemory();
+        return currentGeneration;
+      }
+
+      function resetInteractivePanels() {
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = 'Confirmar correo electrónico';
+        confirmActionPanel.style.display = 'none';
+        retryBtn.disabled = true;
+        retryBtn.textContent = 'Reintentar verificación';
+        retryPanel.style.display = 'none';
+        confirmedPanel.style.display = 'none';
+      }
+
+      function renderAlertElement(msg, kind) {
+        const variant =
+          kind === 'success'
+            ? 'alert-success'
+            : kind === 'info'
+              ? 'alert-info'
+              : 'alert-error';
+        alertBox.className = 'alert ' + variant;
+        // Renderizado exclusivo como texto plano para impedir inyección DOM.
+        alertBox.textContent = String(msg == null ? '' : msg);
+        alertBox.style.display = 'block';
+      }
+
+      function invalidateForSubsequentNavigation() {
+        scrubLocationBar();
+        if (navigationInvalidated) {
+          return;
+        }
+        navigationInvalidated = true;
+        hasTerminalOutcome = true;
+        const abandonedSessionToken = consumeOwnedSessionToken();
+        beginNewLinkGeneration();
+        resetInteractivePanels();
+        renderAlertElement(SUBSEQUENT_NAVIGATION_MESSAGE, 'error');
+        if (abandonedSessionToken) {
+          void revokeSessionBestEffort(abandonedSessionToken);
+        }
+      }
+
+      function reconcilePendingLocationChange() {
+        if (hasUnexpectedLocationMutation()) {
+          invalidateForSubsequentNavigation();
+        }
+      }
+
+      function isCurrentGeneration(gen) {
+        reconcilePendingLocationChange();
+        return !navigationInvalidated && gen === currentGeneration;
+      }
+
+      function createTrackedController(gen) {
+        if (typeof AbortController !== 'function') return null;
+        const controller = new AbortController();
+        if (isCurrentGeneration(gen)) {
+          activeRequestController = controller;
+        } else {
+          try {
+            controller.abort();
+          } catch (_err) {}
+        }
+        return controller;
+      }
+
+      function releaseTrackedController(controller) {
+        if (controller && activeRequestController === controller) {
+          activeRequestController = null;
+        }
+      }
+
+      // Decisión de diseño auditada (F-02 [C]): si hasTerminalOutcome ya es true (incluida una
+      // confirmación completada), restaurar desde BFCache puede conservar el panel informativo
+      // estático sin riesgo, pues las credenciales ya fueron limpiadas, los botones interactivos
+      // permanecen ocultos/deshabilitados y la revocación best-effort ya fue despachada.
+      function invalidatePendingOperationOnPageLeave() {
+        const abandonedSessionToken = consumeOwnedSessionToken();
+        beginNewLinkGeneration();
+        if (abandonedSessionToken) {
+          void revokeSessionBestEffort(abandonedSessionToken);
+        }
+        if (!hasTerminalOutcome) {
+          navigationInvalidated = true;
+          hasTerminalOutcome = true;
+          resetInteractivePanels();
+          renderAlertElement(PAGE_LEAVE_INVALIDATED_MESSAGE, 'error');
+        }
+      }
+
+      if (typeof window.addEventListener === 'function') {
+        window.addEventListener('pagehide', function () {
+          invalidatePendingOperationOnPageLeave();
+        });
+        window.addEventListener('pageshow', function (event) {
+          if (event && event.persisted) {
+            reconcilePendingLocationChange();
+            if (!hasTerminalOutcome) {
+              invalidatePendingOperationOnPageLeave();
+            }
+          }
+        });
+      }
+
+      function showAlert(gen, msg, kind) {
+        if (!isCurrentGeneration(gen)) return;
+        renderAlertElement(msg, kind);
+      }
+
+      function rejectTerminal(gen, msg) {
+        if (!isCurrentGeneration(gen)) return;
+        hasTerminalOutcome = true;
+        const abandonedToken = consumeOwnedSessionToken();
+        clearCredentialsInMemory();
+        resetInteractivePanels();
+        renderAlertElement(msg || INVALID_LINK_MESSAGE, 'error');
+        if (abandonedToken) {
+          void revokeSessionBestEffort(abandonedToken);
+        }
+      }
+
+      function decodeBase64UrlJson(segment) {
+        if (typeof segment !== 'string' || !segment || !BASE64URL_SEGMENT_RE.test(segment)) {
+          return null;
+        }
+        const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
+        const padMod = normalized.length % 4;
+        if (padMod === 1) return null;
+        const padded = padMod === 0 ? normalized : normalized + '='.repeat(4 - padMod);
+        try {
+          const binary = atob(padded);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i += 1) {
+            bytes[i] = binary.charCodeAt(i);
+          }
+          const jsonText = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+          const parsed = JSON.parse(jsonText);
+          return parsed && typeof parsed === 'object' ? parsed : null;
+        } catch (_err) {
+          return null;
+        }
+      }
+
+      function isAllowedAudience(aud) {
+        if (aud === undefined) return true;
+        if (typeof aud === 'string') return aud === 'authenticated';
+        if (Array.isArray(aud)) return aud.length === 1 && aud[0] === 'authenticated';
+        return false;
+      }
+
+      // Barrera local fail-closed de estructura, emisor exacto de STAGING (iss), rol y vigencia (exp).
+      // La verificación criptográfica de la firma y del estado confirmado reside en Supabase Auth.
+      function parsePlausibleSignupJwtForOrigin(token) {
+        if (typeof token !== 'string') return null;
+        const trimmed = token.trim();
+        if (!trimmed || /\s/.test(trimmed)) return null;
+        const parts = trimmed.split('.');
+        if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) return null;
+        if (!BASE64URL_SEGMENT_RE.test(parts[2])) return null;
+
+        const header = decodeBase64UrlJson(parts[0]);
+        const payload = decodeBase64UrlJson(parts[1]);
+        if (!header || !payload) return null;
+
+        const alg = typeof header.alg === 'string' ? header.alg.trim().toLowerCase() : '';
+        if (!alg || alg === 'none') return null;
+
+        const sub = typeof payload.sub === 'string' ? payload.sub.trim() : '';
+        const iss = typeof payload.iss === 'string' ? payload.iss.trim() : '';
+        const exp = payload.exp;
+        if (!sub || iss !== EXPECTED_ISSUER) return null;
+        if (payload.role !== undefined && payload.role !== 'authenticated') return null;
+        if (!isAllowedAudience(payload.aud)) return null;
+        // Margen de 60 s de deriva de reloj local según RFC 7519 §4.1.4.
+        if (typeof exp !== 'number' || !Number.isFinite(exp) || (exp + 60) * 1000 <= Date.now()) {
+          return null;
+        }
+        return { token: trimmed, sub: sub };
+      }
+
+      function isValidConfirmedTimestamp(rawValue) {
+        if (typeof rawValue !== 'string') return false;
+        const trimmed = rawValue.trim();
+        if (!trimmed) return false;
+        const match = ISO_TIMESTAMP_RE.exec(trimmed);
+        if (!match) return false;
+
+        const year = Number(match[1]);
+        const month = Number(match[2]);
+        const day = Number(match[3]);
+        const hour = Number(match[4]);
+        const minute = Number(match[5]);
+        const second = Number(match[6]);
+
+        if (month < 1 || month > 12) return false;
+        const isLeapYear = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+        const daysInMonth =
+          month === 2
+            ? isLeapYear
+              ? 29
+              : 28
+            : month === 4 || month === 6 || month === 9 || month === 11
+              ? 30
+              : 31;
+        if (day < 1 || day > daysInMonth) return false;
+        if (hour > 23 || minute > 59 || second > 59) return false;
+
+        if (match[8]) {
+          const offsetHour = Number(match[9]);
+          const offsetMinute = match[10] !== undefined ? Number(match[10]) : 0;
+          if (offsetHour > 23 || offsetMinute > 59) return false;
+        }
+
+        const normalizedIso =
+          match[1] +
+          '-' +
+          match[2] +
+          '-' +
+          match[3] +
+          'T' +
+          match[4] +
+          ':' +
+          match[5] +
+          ':' +
+          match[6] +
+          (match[7] ? match[7].slice(0, 4).padEnd(4, '0') : '') +
+          (match[8] ? match[8] + match[9] + ':' + (match[10] || '00') : 'Z');
+        const parsedMs = Date.parse(normalizedIso);
+        return Number.isFinite(parsedMs) && parsedMs > 0;
+      }
+
+      // Exige expresamente email_confirmed_at ISO-8601 con fecha real de calendario; no acepta confirmed_at ni phone_confirmed_at.
+      function isConfirmedStagingUser(userObj, expectedSub) {
+        if (!userObj || typeof userObj !== 'object') return false;
+        const id = typeof userObj.id === 'string' ? userObj.id.trim() : '';
+        if (!id || !expectedSub || id !== expectedSub) return false;
+        if (userObj.role !== undefined && userObj.role !== 'authenticated') return false;
+        if (!isAllowedAudience(userObj.aud)) return false;
+        return isValidConfirmedTimestamp(userObj.email_confirmed_at);
+      }
+
+      function extractErrorCode(responseBody) {
+        if (!responseBody || typeof responseBody !== 'object') return '';
+        if (typeof responseBody.error_code === 'string') {
+          return responseBody.error_code.trim().toLowerCase();
+        }
+        if (typeof responseBody.code === 'string') {
+          return responseBody.code.trim().toLowerCase();
+        }
+        return '';
+      }
+
+      function mapInitialLinkError(errorCode, errorName) {
+        const code = String(errorCode || '').trim().toLowerCase();
+        const err = String(errorName || '').trim().toLowerCase();
+        if (code === 'otp_expired' || code === 'flow_state_expired' || err === 'access_denied') {
+          return 'El enlace de confirmación ha expirado o ya fue utilizado. Si ya confirmaste tu correo, abre App Financiera (STG) e inicia sesión; en caso contrario, solicita de nuevo el registro desde la aplicación.';
+        }
+        return INVALID_LINK_MESSAGE;
+      }
+
+      function mapVerifyTokenHashFailure(status, responseBody) {
+        const code = extractErrorCode(responseBody);
+        if (status === 429 || code === 'over_request_rate_limit') {
+          return {
+            terminal: false,
+            message: 'Demasiados intentos en poco tiempo. Espera unos minutos antes de volver a intentarlo.'
+          };
+        }
+        if (status >= 500 && status <= 599) {
+          return {
+            terminal: false,
+            message: 'No se pudo verificar el enlace de confirmación en este momento. Inténtalo de nuevo.'
+          };
+        }
+        return {
+          terminal: true,
+          message:
+            'El enlace de confirmación ha expirado o ya fue utilizado. Si ya confirmaste tu correo, abre App Financiera (STG) e inicia sesión; en caso contrario, solicita de nuevo el registro desde la aplicación.'
+        };
+      }
+
+      function mapUserVerificationFailure(status, responseBody) {
+        const code = extractErrorCode(responseBody);
+        if (status === 429 || code === 'over_request_rate_limit') {
+          return {
+            terminal: false,
+            message: 'Demasiados intentos en poco tiempo. Espera unos instantes y pulsa «Reintentar verificación».'
+          };
+        }
+        if (status >= 500 && status <= 599) {
+          return {
+            terminal: false,
+            message: 'El servicio de autenticación de STAGING no está disponible temporalmente. Pulsa «Reintentar verificación».'
+          };
+        }
+        return {
+          terminal: true,
+          message: INVALID_LINK_MESSAGE
+        };
+      }
+
+      // Revocación best-effort de sesión efímera conocida por el cliente.
+      // Límite técnico: si una petición /verify abortada llegó a crear sesión en servidor pero nunca
+      // entregó su access_token al navegador, el cliente no puede revocar una credencial que desconoce.
+      async function revokeSessionBestEffort(tokenToRevoke) {
+        const normalizedToken = typeof tokenToRevoke === 'string' ? tokenToRevoke.trim() : '';
+        if (!normalizedToken || normalizedToken === activeAccessToken) {
+          return;
+        }
+        const tokenFingerprint = sha256Hex(normalizedToken);
+        if (hasDispatchedLogout(tokenFingerprint)) {
+          return;
+        }
+        recordDispatchedLogoutFingerprint(tokenFingerprint);
+        const logoutController = typeof AbortController === 'function' ? new AbortController() : null;
+        const logoutEntry = { controller: logoutController };
+        inFlightLogoutControllers.set(tokenFingerprint, logoutEntry);
+        const logoutTimeoutId = logoutController
+          ? setTimeout(function () {
+              logoutController.abort();
+            }, LOGOUT_TIMEOUT_MS)
+          : null;
+        await fetch(SUPABASE_ORIGIN + '/auth/v1/logout?scope=local', {
+          method: 'POST',
+          keepalive: true,
+          headers: {
+            'apikey': SUPABASE_PUBLISHABLE_KEY,
+            'Authorization': 'Bearer ' + normalizedToken
+          },
+          signal: logoutController ? logoutController.signal : undefined
+        })
+          .catch(function () {})
+          .finally(function () {
+            if (logoutTimeoutId !== null) {
+              clearTimeout(logoutTimeoutId);
+            }
+            if (inFlightLogoutControllers.get(tokenFingerprint) === logoutEntry) {
+              inFlightLogoutControllers.delete(tokenFingerprint);
+            }
+          });
+      }
+
+      async function finalizeConfirmationSuccess(gen, tokenToRevoke) {
+        if (!isCurrentGeneration(gen)) return;
+        hasTerminalOutcome = true;
+        clearCredentialsInMemory();
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = 'Confirmar correo electrónico';
+        confirmActionPanel.style.display = 'none';
+        retryBtn.disabled = true;
+        retryBtn.textContent = 'Reintentar verificación';
+        retryPanel.style.display = 'none';
+        confirmedPanel.style.display = 'block';
+        renderAlertElement('Correo electrónico confirmado con éxito en STAGING.', 'success');
+        await revokeSessionBestEffort(tokenToRevoke);
+      }
+
+      async function fetchAndVerifyUserWithToken(gen, token, expectedSub) {
+        const controller = createTrackedController(gen);
+        const timeoutId = controller
+          ? setTimeout(function () {
+              controller.abort();
+            }, REQUEST_TIMEOUT_MS)
+          : null;
+
+        try {
+          const resp = await fetch(SUPABASE_ORIGIN + '/auth/v1/user', {
+            method: 'GET',
+            headers: {
+              'apikey': SUPABASE_PUBLISHABLE_KEY,
+              'Authorization': 'Bearer ' + token
+            },
+            signal: controller ? controller.signal : undefined
+          });
+
+          const userData = await resp.json().catch(function () {
+            return null;
+          });
+
+          if (!resp.ok) {
+            const mapped = mapUserVerificationFailure(resp.status, userData);
+            return {
+              outcome: mapped.terminal ? 'terminal_error' : 'transient_error',
+              message: mapped.message
+            };
+          }
+
+          if (!isConfirmedStagingUser(userData, expectedSub)) {
+            return {
+              outcome: 'terminal_error',
+              message:
+                'No se pudo confirmar la verificación del correo en STAGING. Si aún no completaste el registro, solicita un nuevo enlace desde la aplicación.'
+            };
+          }
+
+          return { outcome: 'confirmed' };
+        } catch (err) {
+          const isTimeout = Boolean(err && err.name === 'AbortError');
+          return {
+            outcome: 'transient_error',
+            message: isTimeout
+              ? 'La verificación ha superado el tiempo de espera. Comprueba tu conexión y pulsa «Reintentar verificación».'
+              : 'Error de conexión al comunicarse con el servidor de autenticación de STAGING. Comprueba tu red y pulsa «Reintentar verificación».'
+          };
+        } finally {
+          if (timeoutId !== null) {
+            clearTimeout(timeoutId);
+          }
+          releaseTrackedController(controller);
+        }
+      }
+
+      async function redeemSignupTokenHash(gen, tokenHash) {
+        const controller = createTrackedController(gen);
+        const timeoutId = controller
+          ? setTimeout(function () {
+              controller.abort();
+            }, REQUEST_TIMEOUT_MS)
+          : null;
+
+        try {
+          const verifyResp = await fetch(SUPABASE_ORIGIN + '/auth/v1/verify', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'apikey': SUPABASE_PUBLISHABLE_KEY
+            },
+            body: JSON.stringify({
+              token_hash: tokenHash,
+              type: 'signup'
+            }),
+            signal: controller ? controller.signal : undefined
+          });
+
+          const verifyData = await verifyResp.json().catch(function () {
+            return {};
+          });
+
+          return {
+            ok: verifyResp.ok,
+            status: verifyResp.status,
+            data: verifyData,
+            networkError: false,
+            isTimeout: false
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            status: 0,
+            data: {},
+            networkError: true,
+            isTimeout: Boolean(err && err.name === 'AbortError')
+          };
+        } finally {
+          if (timeoutId !== null) {
+            clearTimeout(timeoutId);
+          }
+          releaseTrackedController(controller);
+        }
+      }
+
+      async function verifyActiveAccessToken(gen) {
+        if (!isCurrentGeneration(gen) || busyGeneration === gen || !activeAccessToken || !expectedUserId) {
+          return;
+        }
+
+        const rechecked = parsePlausibleSignupJwtForOrigin(activeAccessToken);
+        if (!rechecked || rechecked.sub !== expectedUserId) {
+          rejectTerminal(gen, INVALID_LINK_MESSAGE);
+          return;
+        }
+
+        const tokenInFlight = activeAccessToken;
+        const subInFlight = expectedUserId;
+
+        busyGeneration = gen;
+        confirmActionPanel.style.display = 'none';
+        confirmBtn.disabled = true;
+        retryPanel.style.display = 'none';
+        retryBtn.disabled = true;
+        retryBtn.textContent = 'Verificando confirmación...';
+        showAlert(gen, 'Verificando la confirmación de tu correo electrónico en STAGING...', 'info');
+
+        try {
+          const result = await fetchAndVerifyUserWithToken(gen, tokenInFlight, subInFlight);
+          reconcilePendingLocationChange();
+          await yieldMacrotask();
+          if (!isCurrentGeneration(gen)) {
+            return;
+          }
+          if (result.outcome === 'confirmed') {
+            await finalizeConfirmationSuccess(gen, tokenInFlight);
+            return;
+          }
+          if (result.outcome === 'transient_error') {
+            if (!activeAccessToken || !expectedUserId) {
+              rejectTerminal(gen, INVALID_LINK_MESSAGE);
+              return;
+            }
+            retryBtn.disabled = false;
+            retryBtn.textContent = 'Reintentar verificación';
+            retryPanel.style.display = 'block';
+            showAlert(gen, result.message, 'error');
+            return;
+          }
+          rejectTerminal(gen, result.message);
+        } finally {
+          if (busyGeneration === gen) {
+            busyGeneration = 0;
+          }
+        }
+      }
+
+      retryBtn.addEventListener('click', function () {
+        verifyActiveAccessToken(currentGeneration);
+      });
+
+      confirmBtn.addEventListener('click', async function () {
+        const gen = currentGeneration;
+        if (!isCurrentGeneration(gen) || busyGeneration === gen || !pendingTokenHash) {
+          return;
+        }
+
+        const hashInFlight = pendingTokenHash;
+        busyGeneration = gen;
+        alertBox.style.display = 'none';
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = 'Confirmando correo...';
+
+        try {
+          const verifyOutcome = await redeemSignupTokenHash(gen, hashInFlight);
+          reconcilePendingLocationChange();
+          await yieldMacrotask();
+          const verifyData = verifyOutcome.data;
+          const exchangedToken =
+            verifyOutcome.ok && verifyData && typeof verifyData.access_token === 'string'
+              ? verifyData.access_token.trim()
+              : '';
+          const parsedJwt = exchangedToken ? parsePlausibleSignupJwtForOrigin(exchangedToken) : null;
+
+          if (!isCurrentGeneration(gen)) {
+            if (parsedJwt) {
+              void revokeSessionBestEffort(parsedJwt.token);
+            }
+            return;
+          }
+
+          if (verifyOutcome.networkError) {
+            if (!pendingTokenHash) {
+              rejectTerminal(gen, INVALID_LINK_MESSAGE);
+              return;
+            }
+            confirmBtn.disabled = false;
+            confirmBtn.textContent = 'Confirmar correo electrónico';
+            showAlert(
+              gen,
+              verifyOutcome.isTimeout
+                ? 'La solicitud ha superado el tiempo de espera. Comprueba tu conexión e inténtalo de nuevo.'
+                : 'Error de conexión al comunicarse con el servidor de autenticación de STAGING. Comprueba tu red e inténtalo de nuevo.',
+              'error'
+            );
+            return;
+          }
+
+          if (!verifyOutcome.ok) {
+            const verifyMapped = mapVerifyTokenHashFailure(verifyOutcome.status, verifyData);
+            if (verifyMapped.terminal || !pendingTokenHash) {
+              rejectTerminal(gen, verifyMapped.message);
+            } else {
+              confirmBtn.disabled = false;
+              confirmBtn.textContent = 'Confirmar correo electrónico';
+              showAlert(gen, verifyMapped.message, 'error');
+            }
+            return;
+          }
+
+          // El servidor consumió token_hash al responder 2xx.
+          pendingTokenHash = null;
+          confirmActionPanel.style.display = 'none';
+
+          if (!parsedJwt) {
+            rejectTerminal(
+              gen,
+              'La respuesta de verificación recibida no corresponde al entorno STAGING y ha sido rechazada.'
+            );
+            return;
+          }
+
+          if (hasDispatchedLogout(sha256Hex(parsedJwt.token))) {
+            rejectTerminal(gen, mapInitialLinkError('otp_expired', 'access_denied'));
+            return;
+          }
+
+          if (verifyData && verifyData.user != null) {
+            if (!isConfirmedStagingUser(verifyData.user, parsedJwt.sub)) {
+              activeAccessToken = parsedJwt.token;
+              rejectTerminal(
+                gen,
+                'No se pudo confirmar la verificación del correo en STAGING. Solicita un nuevo enlace desde la aplicación.'
+              );
+              return;
+            }
+            await finalizeConfirmationSuccess(gen, parsedJwt.token);
+            return;
+          }
+
+          activeAccessToken = parsedJwt.token;
+          expectedUserId = parsedJwt.sub;
+          const userCheck = await fetchAndVerifyUserWithToken(gen, parsedJwt.token, parsedJwt.sub);
+          reconcilePendingLocationChange();
+          await yieldMacrotask();
+          if (!isCurrentGeneration(gen)) {
+            return;
+          }
+          if (userCheck.outcome === 'confirmed') {
+            await finalizeConfirmationSuccess(gen, parsedJwt.token);
+            return;
+          }
+          if (userCheck.outcome === 'transient_error') {
+            if (!activeAccessToken || !expectedUserId) {
+              rejectTerminal(gen, INVALID_LINK_MESSAGE);
+              return;
+            }
+            retryBtn.disabled = false;
+            retryBtn.textContent = 'Reintentar verificación';
+            retryPanel.style.display = 'block';
+            showAlert(gen, userCheck.message, 'error');
+            return;
+          }
+          rejectTerminal(gen, userCheck.message);
+        } finally {
+          if (busyGeneration === gen) {
+            busyGeneration = 0;
+          }
+        }
+      });
+
+      function evaluateInitialLocation(gen, rawHash, rawSearch) {
+        resetInteractivePanels();
+        alertBox.style.display = 'none';
+
+        // Protección anti-clickjacking en hosting estático.
+        let isFramed = false;
+        try {
+          isFramed = window.self !== window.top;
+        } catch (_err) {
+          isFramed = true;
+        }
+        if (isFramed) {
+          rejectTerminal(gen, 'Por seguridad, esta página no puede utilizarse dentro de un marco embebido.');
+          return;
+        }
+
+        let hashParams;
+        let searchParams;
+        try {
+          hashParams = new URLSearchParams(rawHash);
+          searchParams = new URLSearchParams(rawSearch);
+        } catch (_err) {
+          rejectTerminal(gen, INVALID_LINK_MESSAGE);
+          return;
+        }
+
+        const errorVals = hashParams.getAll('error').concat(searchParams.getAll('error'));
+        const errorCodeVals = hashParams.getAll('error_code').concat(searchParams.getAll('error_code'));
+        const errorDescVals = hashParams
+          .getAll('error_description')
+          .concat(searchParams.getAll('error_description'));
+
+        if (errorVals.length > 0 || errorCodeVals.length > 0 || errorDescVals.length > 0) {
+          const singleCode = errorCodeVals.length === 1 ? errorCodeVals[0] : '';
+          const singleErr = errorVals.length === 1 ? errorVals[0] : '';
+          rejectTerminal(gen, mapInitialLinkError(singleCode, singleErr));
+          return;
+        }
+
+        // Validación estricta mediante getAll() (política fail-closed).
+        const queryAccessTokens = searchParams.getAll('access_token');
+        const queryRefreshTokens = searchParams.getAll('refresh_token');
+        const queryTokenHashes = searchParams.getAll('token_hash');
+        const queryTokens = searchParams.getAll('token');
+        const queryCodes = searchParams.getAll('code');
+        const queryTokenTypes = searchParams.getAll('token_type');
+        const queryTypes = searchParams.getAll('type');
+
+        const hashAccessTokens = hashParams.getAll('access_token');
+        const hashRefreshTokens = hashParams.getAll('refresh_token');
+        const hashTokenHashes = hashParams.getAll('token_hash');
+        const hashTokens = hashParams.getAll('token');
+        const hashCodes = hashParams.getAll('code');
+        const hashTokenTypes = hashParams.getAll('token_type');
+        const hashTypes = hashParams.getAll('type');
+
+        // 1. Prohibir access_token, refresh_token, token crudo o códigos de intercambio en query/hash no autorizados.
+        if (
+          queryAccessTokens.length > 0 ||
+          queryRefreshTokens.length > 0 ||
+          queryTokens.length > 0 ||
+          hashTokens.length > 0 ||
+          queryCodes.length > 0 ||
+          hashCodes.length > 0 ||
+          queryTokenTypes.length > 0
+        ) {
+          rejectTerminal(gen, INVALID_LINK_MESSAGE);
+          return;
+        }
+
+        // 2. Exigir exactamente UNA credencial en total.
+        const totalCredentials =
+          hashAccessTokens.length + queryTokenHashes.length + hashTokenHashes.length;
+        if (totalCredentials !== 1) {
+          rejectTerminal(gen, INVALID_LINK_MESSAGE);
+          return;
+        }
+
+        // 3. Exigir exactamente UN parámetro type='signup' en la misma ubicación que la credencial.
+        const totalTypes = queryTypes.length + hashTypes.length;
+        if (totalTypes !== 1) {
+          rejectTerminal(gen, INVALID_LINK_MESSAGE);
+          return;
+        }
+
+        if (hashAccessTokens.length === 1) {
+          const candidateToken = hashAccessTokens[0];
+          const validTokenType =
+            hashTokenTypes.length === 0 ||
+            (hashTokenTypes.length === 1 && hashTokenTypes[0].trim().toLowerCase() === 'bearer');
+          const parsed = parsePlausibleSignupJwtForOrigin(candidateToken);
+          if (
+            hashTypes.length !== 1 ||
+            hashTypes[0] !== 'signup' ||
+            hashRefreshTokens.length > 1 ||
+            !validTokenType ||
+            !parsed
+          ) {
+            rejectTerminal(gen, INVALID_LINK_MESSAGE);
+            return;
+          }
+          const tokenFingerprint = sha256Hex(parsed.token);
+          if (hasDispatchedLogout(tokenFingerprint)) {
+            rejectTerminal(gen, mapInitialLinkError('otp_expired', 'access_denied'));
+            return;
+          }
+          activeAccessToken = parsed.token;
+          expectedUserId = parsed.sub;
+          verifyActiveAccessToken(gen);
+          return;
+        }
+
+        if (hashTokenHashes.length === 1) {
+          const candidateHash = hashTokenHashes[0];
+          if (
+            hashTypes.length !== 1 ||
+            hashTypes[0] !== 'signup' ||
+            hashRefreshTokens.length > 0 ||
+            hashTokenTypes.length > 0 ||
+            !TOKEN_HASH_RE.test(candidateHash)
+          ) {
+            rejectTerminal(gen, INVALID_LINK_MESSAGE);
+            return;
+          }
+          // No canjear automáticamente durante la carga inicial para proteger frente a escáneres de enlaces.
+          pendingTokenHash = candidateHash;
+          confirmBtn.disabled = false;
+          confirmActionPanel.style.display = 'block';
+          return;
+        }
+
+        if (queryTokenHashes.length === 1) {
+          const candidateQueryHash = queryTokenHashes[0];
+          if (
+            queryTypes.length !== 1 ||
+            queryTypes[0] !== 'signup' ||
+            hashRefreshTokens.length > 0 ||
+            hashTokenTypes.length > 0 ||
+            !TOKEN_HASH_RE.test(candidateQueryHash)
+          ) {
+            rejectTerminal(gen, INVALID_LINK_MESSAGE);
+            return;
+          }
+          // No canjear automáticamente durante la carga inicial para proteger frente a escáneres de enlaces.
+          pendingTokenHash = candidateQueryHash;
+          confirmBtn.disabled = false;
+          confirmActionPanel.style.display = 'block';
+          return;
+        }
+
+        rejectTerminal(gen, INVALID_LINK_MESSAGE);
+      }
+
+      function processInitialLocation() {
+        const rawHash =
+          typeof window.location.hash === 'string' && window.location.hash.startsWith('#')
+            ? window.location.hash.slice(1)
+            : '';
+        const rawSearch =
+          typeof window.location.search === 'string' && window.location.search.startsWith('?')
+            ? window.location.search.slice(1)
+            : '';
+
+        const gen = beginNewLinkGeneration();
+        if (!scrubLocationBar()) {
+          navigationInvalidated = true;
+          hasTerminalOutcome = true;
+          clearCredentialsInMemory();
+          resetInteractivePanels();
+          renderAlertElement(SCRUB_FAILED_MESSAGE, 'error');
+          return;
+        }
+
+        initialHistoryLength =
+          window.history && typeof window.history.length === 'number'
+            ? window.history.length
+            : null;
+        installMonotonicUrlTransitionTraps();
+        evaluateInitialLocation(gen, rawHash, rawSearch);
+      }
+
+      if (typeof window.addEventListener === 'function') {
+        const handleSubsequentNavigation = function () {
+          if (isScrubbingLocation) return;
+          invalidateForSubsequentNavigation();
+        };
+        window.addEventListener('hashchange', handleSubsequentNavigation);
+        window.addEventListener('popstate', handleSubsequentNavigation);
+      }
+
+      processInitialLocation();
+    })();
+  </script>
+</body>
+</html>
