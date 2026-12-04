@@ -202,17 +202,34 @@ function createVmHarness({ url, framed = false, fetchHandler }) {
 
   vm.runInNewContext(inlineScript, sandbox, { filename: 'staging/confirm-signup.html' });
 
+  const applyFragmentMutation = (newFragment, stripEmptyHash = false) => {
+    const oldURL = locationObj.href;
+    const normalized = newFragment.startsWith('#') ? newFragment : `#${newFragment}`;
+    locationObj.hash = normalized === '#' ? '' : normalized;
+    const suffix = stripEmptyHash && normalized === '#' ? '' : normalized;
+    locationObj.href = `${locationObj.origin}${locationObj.pathname}${locationObj.search}${suffix}`;
+    return { type: 'hashchange', oldURL, newURL: locationObj.href };
+  };
+
   return {
     elements,
     fetchCalls,
     replaceStateCalls,
     locationObj,
     changeFragment(newFragment) {
-      const normalized = newFragment.startsWith('#') ? newFragment : `#${newFragment}`;
-      locationObj.hash = normalized === '#' ? '' : normalized;
-      locationObj.href = `${locationObj.origin}${locationObj.pathname}${locationObj.search}${normalized}`;
+      const ev = applyFragmentMutation(newFragment, false);
       for (const fn of windowListeners.get('hashchange') || []) {
-        fn();
+        fn(ev);
+      }
+    },
+    queueFragments(fragmentsArray, { stripEmptyHash = false } = {}) {
+      const queuedEvents = fragmentsArray.map((frag) =>
+        applyFragmentMutation(frag, stripEmptyHash)
+      );
+      for (const ev of queuedEvents) {
+        for (const fn of windowListeners.get('hashchange') || []) {
+          fn(ev);
+        }
       }
     },
     triggerPageHide() {
@@ -1369,6 +1386,171 @@ await runTest('5b. [Codex /verify Session Revocation] Late /verify, abandoned GE
   }
 });
 
+await runTest('5c. [Codex F-01 Queued hashchange] Multiple synchronous fragment mutations before event dispatch preserve final link and never discard it', async () => {
+  const subA = 'aaaa1111-2222-4333-8444-555555555555';
+  const subB = 'bbbb1111-2222-4333-8444-555555555555';
+  const jwtA = makeValidStagingJwt({ sub: subA });
+  const jwtB = makeValidStagingJwt({ sub: subB });
+
+  // 1. Exact Codex F-01 reproducer: ['#error=access_denied', '#token_hash=valid_hash&type=signup']
+  //    AND ['#token_hash=first_hash&type=signup', '#token_hash=second_hash&type=signup']
+  for (const sequence of [
+    ['#error=access_denied', '#token_hash=valid_hash_0123456789abcdef&type=signup'],
+    [
+      '#token_hash=first_hash_0123456789abcdef&type=signup',
+      '#token_hash=valid_hash_0123456789abcdef&type=signup',
+    ],
+  ]) {
+    const redeemed = [];
+    const h = createVmHarness({
+      url: 'https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html',
+      fetchHandler: async (url, opts) => {
+        if (url === `${STAGING_ORIGIN}/auth/v1/verify`) {
+          const body = JSON.parse(opts.body);
+          redeemed.push(body.token_hash);
+          return jsonResponse(200, {
+            access_token: jwtB,
+            token_type: 'bearer',
+            user: {
+              id: subB,
+              aud: 'authenticated',
+              role: 'authenticated',
+              email_confirmed_at: '2026-12-04T09:00:00Z',
+            },
+          });
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          return jsonResponse(204, {});
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    await flushMicrotasks(2);
+
+    h.queueFragments(sequence);
+    await flushMicrotasks(4);
+
+    assert.equal(h.locationObj.hash, '');
+    assert.equal(
+      h.locationObj.href,
+      'https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html'
+    );
+    assert.equal(h.elements.confirmActionPanel.style.display, 'block');
+    assert.equal(h.elements.confirmBtn.disabled, false);
+    assert.equal(h.elements.alertBox.style.display, 'none');
+
+    await h.elements.confirmBtn.click();
+    await flushMicrotasks(6);
+    assert.deepEqual(redeemed, ['valid_hash_0123456789abcdef']);
+    assert.equal(h.elements.confirmedPanel.style.display, 'block');
+    assert.match(h.elements.alertBox.className, /alert-success/);
+  }
+
+  // 2. Two queued #access_token links ([jwtA, jwtB]): 0 network calls for superseded jwtA, confirms jwtB
+  {
+    const seenAuthHeaders = [];
+    const hTokens = createVmHarness({
+      url: 'https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html',
+      fetchHandler: async (url, opts) => {
+        seenAuthHeaders.push(`${url}::${opts.headers.Authorization}`);
+        if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
+          assert.equal(opts.headers.Authorization, `Bearer ${jwtB}`);
+          return jsonResponse(200, {
+            id: subB,
+            aud: 'authenticated',
+            role: 'authenticated',
+            email_confirmed_at: '2026-12-04T09:01:00Z',
+          });
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          assert.equal(opts.headers.Authorization, `Bearer ${jwtB}`);
+          return jsonResponse(204, {});
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    await flushMicrotasks(2);
+
+    hTokens.queueFragments([`#access_token=${jwtA}&type=signup`, `#access_token=${jwtB}&type=signup`]);
+    await flushMicrotasks(8);
+
+    assert.equal(hTokens.locationObj.hash, '');
+    assert.equal(hTokens.elements.confirmedPanel.style.display, 'block');
+    assert.deepEqual(seenAuthHeaders, [
+      `${STAGING_ORIGIN}/auth/v1/user::Bearer ${jwtB}`,
+      `${STAGING_ORIGIN}/auth/v1/logout?scope=local::Bearer ${jwtB}`,
+    ]);
+  }
+
+  // 3. ['#valid', ''] (where final destination IS empty) MUST reject with error (both standard '#' and stripped '')
+  for (const stripEmptyHash of [false, true]) {
+    const hEmptyFinal = createVmHarness({
+      url: 'https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#token_hash=init_hash_0123456789abcdef&type=signup',
+    });
+    await flushMicrotasks(2);
+    assert.equal(hEmptyFinal.elements.confirmBtn.disabled, false);
+
+    hEmptyFinal.queueFragments(
+      ['#token_hash=valid_hash_0123456789abcdef&type=signup', ''],
+      { stripEmptyHash }
+    );
+    await flushMicrotasks(4);
+
+    assert.equal(hEmptyFinal.locationObj.hash, '');
+    assert.equal(
+      hEmptyFinal.locationObj.href,
+      'https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html'
+    );
+    assert.equal(hEmptyFinal.elements.confirmActionPanel.style.display, 'none');
+    assert.equal(hEmptyFinal.elements.confirmBtn.disabled, true);
+    assert.match(hEmptyFinal.elements.alertBox.className, /alert-error/);
+  }
+
+  // 4. ['#valid', '', '#valid'] (3 queued events returning to #valid) keeps #valid active and operative
+  for (const stripEmptyHash of [false, true]) {
+    const hRoundtrip = createVmHarness({
+      url: 'https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html',
+      fetchHandler: async (url) => {
+        if (url === `${STAGING_ORIGIN}/auth/v1/verify`) {
+          return jsonResponse(200, {
+            access_token: jwtA,
+            token_type: 'bearer',
+            user: {
+              id: subA,
+              aud: 'authenticated',
+              role: 'authenticated',
+              email_confirmed_at: '2026-12-04T09:02:00Z',
+            },
+          });
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          return jsonResponse(204, {});
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    await flushMicrotasks(2);
+
+    hRoundtrip.queueFragments(
+      [
+        '#token_hash=roundtrip_hash_0123456789abcdef&type=signup',
+        '',
+        '#token_hash=roundtrip_hash_0123456789abcdef&type=signup',
+      ],
+      { stripEmptyHash }
+    );
+    await flushMicrotasks(4);
+
+    assert.equal(hRoundtrip.elements.confirmActionPanel.style.display, 'block');
+    assert.equal(hRoundtrip.elements.confirmBtn.disabled, false);
+    assert.equal(hRoundtrip.elements.alertBox.style.display, 'none');
+
+    await hRoundtrip.elements.confirmBtn.click();
+    await flushMicrotasks(6);
+    assert.equal(hRoundtrip.elements.confirmedPanel.style.display, 'block');
+  }
+});
+
 // ============================================================================
 // 4. REGRESSION SUITE
 // ============================================================================
@@ -1734,12 +1916,19 @@ if (process.argv.includes('--browser')) {
                       role: 'authenticated',
                       email_confirmed_at: '2025-02-30T12:00:00Z',
                     }
-                  : {
-                      id: sub,
-                      aud: 'authenticated',
-                      role: 'authenticated',
-                      email_confirmed_at: '2026-12-04T08:09:00Z',
-                    };
+                  : mode === 'valid_verify_email'
+                    ? {
+                        id: '77777777-2222-4333-8444-555555555555',
+                        aud: 'authenticated',
+                        role: 'authenticated',
+                        email_confirmed_at: '2026-12-04T08:30:00Z',
+                      }
+                    : {
+                        id: sub,
+                        aud: 'authenticated',
+                        role: 'authenticated',
+                        email_confirmed_at: '2026-12-04T08:09:00Z',
+                      };
           } else if (reqUrl.includes('/auth/v1/logout')) {
             const authHeader =
               ev.request.headers.Authorization || ev.request.headers.authorization || '';
@@ -1934,6 +2123,61 @@ if (process.argv.includes('--browser')) {
       })`);
       assert.equal(finalVerifyRaceUi.confirmedDisplay, 'none');
       assert.match(finalVerifyRaceUi.alertClass, /alert-error/);
+
+      // Browser Check 5 (Codex F-01): Two synchronous window.location.hash mutations in real Chromium queue 2 hashchange events and keep final #token_hash active
+      await send('Page.navigate', { url: 'about:blank' });
+      await waitExpr(`window.location.href === 'about:blank'`);
+      mode = 'valid_verify_email';
+      browserLogoutAuthHeaders.length = 0;
+      await send('Page.navigate', {
+        url: `${baseUrl}/staging/confirm-signup.html`,
+      });
+      await waitExpr(`document.getElementById('alertBox').className.includes('alert-error')`);
+      await send('Runtime.evaluate', {
+        expression: `
+          window.__hashchangeCount = 0;
+          window.addEventListener('hashchange', function () {
+            window.__hashchangeCount += 1;
+          });
+          window.location.hash = '#error=access_denied';
+          window.location.hash = '#token_hash=abcdef0123456789abcdef0123456789&type=signup';
+        `,
+      });
+      await waitExpr(`window.__hashchangeCount === 2`);
+      await new Promise((r) => setTimeout(r, 100));
+
+      const queuedHashState = await waitExpr(`({
+        href: window.location.href,
+        hash: window.location.hash,
+        btnDisabled: document.getElementById('confirmBtn').disabled,
+        actionDisplay: getComputedStyle(document.getElementById('confirmActionPanel')).display,
+        alertDisplay: getComputedStyle(document.getElementById('alertBox')).display,
+        cspViolations: window.__cspViolations.length
+      })`);
+      assert.equal(queuedHashState.href, `${baseUrl}/staging/confirm-signup.html`);
+      assert.equal(queuedHashState.hash, '');
+      assert.equal(queuedHashState.btnDisabled, false);
+      assert.equal(queuedHashState.actionDisplay, 'block');
+      assert.equal(queuedHashState.alertDisplay, 'none');
+      assert.equal(queuedHashState.cspViolations, 0);
+
+      await send('Runtime.evaluate', {
+        expression: `document.getElementById('confirmBtn').click()`,
+      });
+      const queuedConfirmedState = await waitExpr(`(() => {
+        const panel = document.getElementById('confirmedPanel');
+        if (!panel || getComputedStyle(panel).display !== 'block') return null;
+        return {
+          alertText: document.getElementById('alertBox').textContent,
+          cspViolations: window.__cspViolations.length
+        };
+      })()`);
+      assert.equal(
+        queuedConfirmedState.alertText,
+        'Correo electrónico confirmado con éxito en STAGING.'
+      );
+      assert.equal(queuedConfirmedState.cspViolations, 0);
+      assert.deepEqual(browserLogoutAuthHeaders, [`Bearer ${verifyJwt}`]);
     } finally {
       try {
         if (ws) ws.close();

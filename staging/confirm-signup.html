@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-+A8J4aZPwmKN7zv+NN/KIBPBfjZypCmpcZbjogae+qQ='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-lGNHLFMFWomY4V7W3FrJxt/fUyOtc4g5WcY6iAF2Gt4='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
   <title>Mi Cartera Financiera (ENTORNO STAGING) — Confirmación de Registro</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
@@ -119,6 +119,7 @@
       let pendingTokenHash = null;
       let sessionIssuedByVerify = false;
       let isScrubbingLocation = false;
+      let scrubbedCurrentLocation = false;
 
       // Huella SHA-256 síncrona para deduplicar revocaciones sin retener el JWT en claro.
       function sha256Hex(input) {
@@ -870,14 +871,19 @@
       });
 
       function scrubLocationBar() {
+        const currentHref = typeof window.location.href === 'string' ? window.location.href : '';
         if (
-          (window.location.hash || window.location.search) &&
+          (window.location.hash ||
+            window.location.search ||
+            currentHref.indexOf('#') !== -1 ||
+            currentHref.indexOf('?') !== -1) &&
           window.history &&
           typeof window.history.replaceState === 'function'
         ) {
           isScrubbingLocation = true;
           try {
             window.history.replaceState(null, document.title, window.location.pathname);
+            scrubbedCurrentLocation = true;
           } catch (_err) {
             // Continuar de forma segura si el navegador restringe replaceState
           } finally {
@@ -1061,6 +1067,7 @@
             : '';
 
         // Limpieza síncrona inmediata de fragmentos y query params en barra de direcciones e historial.
+        scrubbedCurrentLocation = false;
         scrubLocationBar();
 
         // Conservar temporalmente en pila cualquier sesión emitida por /verify en la generación sustituida.
@@ -1081,8 +1088,27 @@
       }
 
       if (typeof window.addEventListener === 'function') {
-        window.addEventListener('hashchange', function () {
+        window.addEventListener('hashchange', function (event) {
           if (isScrubbingLocation) return;
+          const currentHref = typeof window.location.href === 'string' ? window.location.href : '';
+          const eventNewUrl =
+            event && typeof event.newURL === 'string' && event.newURL ? event.newURL : '';
+          if (eventNewUrl) {
+            if (eventNewUrl !== currentHref) {
+              if (eventNewUrl.indexOf('#') !== -1 && currentHref.indexOf('#') === -1) {
+                scrubbedCurrentLocation = false;
+              }
+              return;
+            }
+            if (
+              scrubbedCurrentLocation &&
+              !window.location.hash &&
+              !window.location.search &&
+              currentHref.indexOf('#') === -1
+            ) {
+              return;
+            }
+          }
           processIncomingLocation();
         });
       }
