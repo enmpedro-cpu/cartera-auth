@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-+gvEXp+6Qi7/ZuhQ9QicxTrqbJRvKYCpbcq0O7DRWrw='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ytMzXJZIjO1n7PPXWGtVTvGSG3krfooNerae/IVXCL0='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
   <title>Mi Cartera Financiera (ENTORNO STAGING) — Confirmación de Registro</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
@@ -104,6 +104,8 @@
         'El enlace de esta pestaña cambió y, por seguridad, la verificación anterior se ha cancelado. Si necesitas confirmar un nuevo enlace, ábrelo en una pestaña nueva; si ya confirmaste tu correo, abre App Financiera (STG) e inicia sesión.';
       const SCRUB_FAILED_MESSAGE =
         'Por seguridad, este navegador no permitió limpiar las credenciales de la barra de direcciones. Abre el enlace de confirmación en el navegador predeterminado del dispositivo.';
+      const PAGE_LEAVE_INVALIDATED_MESSAGE =
+        'Por seguridad, la verificación pendiente se canceló al abandonar esta página y las credenciales temporales fueron eliminadas. Si aún necesitas confirmar tu correo, vuelve a abrir el enlace desde tu mensaje o inicia sesión en App Financiera (STG) si ya lo confirmaste.';
 
       const alertBox = document.getElementById('alertBox');
       const confirmActionPanel = document.getElementById('confirmActionPanel');
@@ -126,6 +128,7 @@
       let initialHistoryLength = null;
       let externalUrlTransitionDetected = false;
       let navigationInvalidated = false;
+      let hasTerminalOutcome = false;
 
       // Huella SHA-256 síncrona para deduplicar revocaciones sin retener el JWT en claro.
       function sha256Hex(input) {
@@ -286,15 +289,34 @@
       function installMonotonicHistoryMethodTrap(historyTarget, methodName) {
         if (!historyTarget) return;
         try {
-          const origFn = historyTarget[methodName];
+          let owner = historyTarget;
+          while (
+            owner &&
+            owner !== Object.prototype &&
+            !Object.prototype.hasOwnProperty.call(owner, methodName)
+          ) {
+            owner = Object.getPrototypeOf(owner);
+          }
+          const holder = owner && owner !== Object.prototype ? owner : historyTarget;
+          const origFn = holder[methodName];
           if (typeof origFn !== 'function') return;
-          historyTarget[methodName] = function () {
-            if (!isScrubbingLocation) {
-              externalUrlTransitionDetected = true;
+          holder[methodName] = function () {
+            if (isScrubbingLocation) {
+              return origFn.apply(this, arguments);
             }
-            return origFn.apply(this, arguments);
+            const result = origFn.apply(this, arguments);
+            externalUrlTransitionDetected = true;
+            invalidateForSubsequentNavigation();
+            return result;
           };
         } catch (_err) {}
+      }
+
+      function isCrossDocumentNavigateEvent(navEvent) {
+        if (!navEvent || typeof navEvent !== 'object') return false;
+        if (navEvent.sameDocument === false) return true;
+        if (navEvent.destination && navEvent.destination.sameDocument === false) return true;
+        return false;
       }
 
       // Compatibilidad móvil verificable: window.navigation (Navigation API) se usa de forma
@@ -302,15 +324,33 @@
       // en iOS Safari <= 26.1 ni en Firefox móvil. En motores sin Navigation API, la combinación
       // de CSP estricta (script-src por hash exacto, sin scripts de terceros), el estándar HTML §7.4.2
       // (quitar '#' sin history.replaceState recarga el documento o conserva '#' en location.href),
-      // la intercepción de history.pushState/replaceState, history.length y yieldMacrotask() cubre
-      // las navegaciones reales sin romper iPhones reales.
+      // la intercepción activa de history.pushState/replaceState, history.length y yieldMacrotask()
+      // cubre las navegaciones reales sin romper iPhones reales.
       function installMonotonicUrlTransitionTraps() {
         if (window.navigation && typeof window.navigation.addEventListener === 'function') {
           try {
-            window.navigation.addEventListener('navigate', function () {
-              if (!isScrubbingLocation) {
-                externalUrlTransitionDetected = true;
+            window.navigation.addEventListener('currententrychange', function () {
+              if (isScrubbingLocation) return;
+              externalUrlTransitionDetected = true;
+              invalidateForSubsequentNavigation();
+            });
+          } catch (_err) {}
+          try {
+            window.navigation.addEventListener('navigate', function (navEvent) {
+              if (
+                isScrubbingLocation ||
+                isCrossDocumentNavigateEvent(navEvent) ||
+                (navEvent && navEvent.defaultPrevented)
+              ) {
+                return;
               }
+              Promise.resolve().then(function () {
+                if (isScrubbingLocation || (navEvent && navEvent.defaultPrevented)) {
+                  return;
+                }
+                externalUrlTransitionDetected = true;
+                invalidateForSubsequentNavigation();
+              });
             });
           } catch (_err) {}
         }
@@ -415,6 +455,7 @@
           return;
         }
         navigationInvalidated = true;
+        hasTerminalOutcome = true;
         const abandonedSessionToken = consumeOwnedSessionToken();
         beginNewLinkGeneration();
         resetInteractivePanels();
@@ -454,12 +495,30 @@
         }
       }
 
+      function invalidatePendingOperationOnPageLeave() {
+        const abandonedSessionToken = consumeOwnedSessionToken();
+        beginNewLinkGeneration();
+        if (abandonedSessionToken) {
+          void revokeSessionBestEffort(abandonedSessionToken);
+        }
+        if (!hasTerminalOutcome) {
+          navigationInvalidated = true;
+          hasTerminalOutcome = true;
+          resetInteractivePanels();
+          renderAlertElement(PAGE_LEAVE_INVALIDATED_MESSAGE, 'error');
+        }
+      }
+
       if (typeof window.addEventListener === 'function') {
         window.addEventListener('pagehide', function () {
-          const abandonedSessionToken = consumeOwnedSessionToken();
-          beginNewLinkGeneration();
-          if (abandonedSessionToken) {
-            void revokeSessionBestEffort(abandonedSessionToken);
+          invalidatePendingOperationOnPageLeave();
+        });
+        window.addEventListener('pageshow', function (event) {
+          if (event && event.persisted) {
+            reconcilePendingLocationChange();
+            if (!hasTerminalOutcome) {
+              invalidatePendingOperationOnPageLeave();
+            }
           }
         });
       }
@@ -471,6 +530,7 @@
 
       function rejectTerminal(gen, msg) {
         if (!isCurrentGeneration(gen)) return;
+        hasTerminalOutcome = true;
         const abandonedToken = consumeOwnedSessionToken();
         clearCredentialsInMemory();
         resetInteractivePanels();
@@ -704,6 +764,7 @@
 
       async function finalizeConfirmationSuccess(gen, tokenToRevoke) {
         if (!isCurrentGeneration(gen)) return;
+        hasTerminalOutcome = true;
         clearCredentialsInMemory();
         confirmBtn.disabled = true;
         confirmBtn.textContent = 'Confirmar correo electrónico';
@@ -712,7 +773,7 @@
         retryBtn.textContent = 'Reintentar verificación';
         retryPanel.style.display = 'none';
         confirmedPanel.style.display = 'block';
-        showAlert(gen, 'Correo electrónico confirmado con éxito en STAGING.', 'success');
+        renderAlertElement('Correo electrónico confirmado con éxito en STAGING.', 'success');
         await revokeSessionBestEffort(tokenToRevoke);
       }
 
@@ -1162,6 +1223,7 @@
         const gen = beginNewLinkGeneration();
         if (!scrubLocationBar()) {
           navigationInvalidated = true;
+          hasTerminalOutcome = true;
           clearCredentialsInMemory();
           resetInteractivePanels();
           renderAlertElement(SCRUB_FAILED_MESSAGE, 'error');

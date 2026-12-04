@@ -84,7 +84,9 @@ function createVmHarness({
   url,
   framed = false,
   throwOnReplaceState = false,
+  throwOnPushState = false,
   enableNavigationApi = false,
+  emitCurrentEntryChange = true,
   scriptTransform = (s) => s,
   fetchHandler,
 }) {
@@ -110,10 +112,15 @@ function createVmHarness({
   let locHash = parsedUrl.hash;
   let historyLength = 1;
 
-  const emitNavigationApiEvent = () => {
+  const emitNavigationApiEvent = (navInit = {}) => {
     if (!enableNavigationApi) return;
     for (const fn of navigationListeners.get('navigate') || []) {
-      fn({ type: 'navigate' });
+      fn({ type: 'navigate', defaultPrevented: false, ...navInit });
+    }
+    if (emitCurrentEntryChange && !navInit.defaultPrevented && navInit.sameDocument !== false) {
+      for (const fn of navigationListeners.get('currententrychange') || []) {
+        fn({ type: 'currententrychange' });
+      }
     }
   };
 
@@ -139,6 +146,9 @@ function createVmHarness({
       return historyLength;
     },
     pushState(state, title, newUrl) {
+      if (throwOnPushState) {
+        throw new Error('Simulated SecurityError in pushState');
+      }
       const resolved = new URL(newUrl, locOrigin);
       locPathname = resolved.pathname;
       locSearch = resolved.search;
@@ -315,8 +325,19 @@ function createVmHarness({
         fn({ type: 'popstate' });
       }
     },
+    simulateNavigationCommit(newUrl) {
+      const resolved = new URL(newUrl, locOrigin);
+      locPathname = resolved.pathname;
+      locSearch = resolved.search;
+      locHash = resolved.hash;
+      locHref = resolved.href;
+      emitNavigationApiEvent();
+    },
     triggerPageHide() {
-      for (const fn of windowListeners.get('pagehide') || []) fn();
+      for (const fn of windowListeners.get('pagehide') || []) fn({ type: 'pagehide', persisted: true });
+    },
+    triggerPageShow(persisted = true) {
+      for (const fn of windowListeners.get('pageshow') || []) fn({ type: 'pageshow', persisted });
     },
   };
 }
@@ -787,6 +808,127 @@ await runTest('4. [Single-Link Invalidation & Implicit Revocation] Pending GET /
     );
     assert.deepEqual(revokedHeaders, [`Bearer ${jwt1}`]);
     assert.equal(h.fetchCalls.length, 2);
+  }
+
+  // [Codex History API / Navigation API Immediate Invalidation F-01]:
+  // With GET /auth/v1/user pending FOREVER and ZERO subsequent user interaction,
+  // history.pushState, history.replaceState, and Navigation API ('currententrychange' & 'navigate'-only)
+  // MUST IMMEDIATELY scrub URL, abort GET /user, show error UI, and dispatch 1 POST /logout
+  for (const navCase of [
+    { name: 'pushState_no_nav_api', enableNavigationApi: false, emitCurrentEntryChange: false },
+    { name: 'replaceState_no_nav_api', enableNavigationApi: false, emitCurrentEntryChange: false },
+    { name: 'navigation_api_currententrychange', enableNavigationApi: true, emitCurrentEntryChange: true },
+    { name: 'navigation_api_navigate_only', enableNavigationApi: true, emitCurrentEntryChange: false },
+  ]) {
+    const neverResolvedUserGate = createDeferred();
+    let pendingSignal = null;
+    const immediateLogouts = [];
+    const jwtCase = makeValidStagingJwt({ sub, jti: `hist_${navCase.name}` });
+
+    const hHist = createVmHarness({
+      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwtCase}&refresh_token=rt_hist&type=signup`,
+      enableNavigationApi: navCase.enableNavigationApi,
+      emitCurrentEntryChange: navCase.emitCurrentEntryChange,
+      fetchHandler: async (url, opts) => {
+        if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
+          pendingSignal = opts.signal;
+          return neverResolvedUserGate.promise;
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          immediateLogouts.push(opts.headers.Authorization);
+          return jsonResponse(204, {});
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    await flushMicrotasks(2);
+    assert.equal(Boolean(pendingSignal && !pendingSignal.aborted), true);
+    assert.equal(immediateLogouts.length, 0);
+
+    const newPath =
+      '/cartera-auth/staging/confirm-signup.html?token_hash=nuevo_hash_0123456789abcdef&type=signup';
+    if (navCase.name === 'pushState_no_nav_api') {
+      hHist.windowObj.history.pushState(null, '', newPath);
+    } else if (navCase.name === 'replaceState_no_nav_api') {
+      hHist.windowObj.history.replaceState(null, '', newPath);
+    } else {
+      hHist.simulateNavigationCommit(newPath);
+      await Promise.resolve();
+    }
+
+    // Check IMMEDIATELY while GET /auth/v1/user is still unresolved and with 0 further interaction
+    assert.equal(hHist.locationObj.search, '', `URL search not scrubbed in ${navCase.name}`);
+    assert.equal(hHist.locationObj.hash, '', `URL hash not scrubbed in ${navCase.name}`);
+    assert.equal(
+      hHist.locationObj.href,
+      'https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html'
+    );
+    assert.equal(
+      Boolean(pendingSignal && pendingSignal.aborted),
+      true,
+      `Pending GET /user not aborted in ${navCase.name}`
+    );
+    assert.equal(hHist.elements.confirmedPanel.style.display, 'none');
+    assert.equal(hHist.elements.confirmActionPanel.style.display, 'none');
+    assert.equal(hHist.elements.confirmBtn.disabled, true);
+    assert.match(hHist.elements.alertBox.className, /alert-error/);
+    assert.match(hHist.elements.alertBox.textContent, /pestaña nueva/);
+    assert.deepEqual(
+      immediateLogouts,
+      [`Bearer ${jwtCase}`],
+      `Expected immediate single POST /logout in ${navCase.name}`
+    );
+
+    // Late 200 OK afterwards must neither alter UI nor send a 2nd POST /logout
+    neverResolvedUserGate.resolve(
+      jsonResponse(200, {
+        id: sub,
+        aud: 'authenticated',
+        role: 'authenticated',
+        email_confirmed_at: '2026-12-04T09:30:00Z',
+      })
+    );
+    await flushMicrotasks(4);
+    assert.equal(hHist.elements.confirmedPanel.style.display, 'none');
+    assert.deepEqual(immediateLogouts, [`Bearer ${jwtCase}`]);
+  }
+
+  // Rejected history.pushState throwing SecurityError (uncommitted navigation) MUST NOT cause false invalidation
+  {
+    const okUserGate = createDeferred();
+    const jwtRejectedPush = makeValidStagingJwt({ sub, jti: 'rejected_push' });
+    const logoutsRejectedPush = [];
+
+    const hRejectedPush = createVmHarness({
+      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwtRejectedPush}&type=signup`,
+      throwOnPushState: true,
+      fetchHandler: async (url, opts) => {
+        if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
+          return okUserGate.promise;
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          logoutsRejectedPush.push(opts.headers.Authorization);
+          return jsonResponse(204, {});
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    await flushMicrotasks(2);
+    assert.throws(() => {
+      hRejectedPush.windowObj.history.pushState(null, '', 'https://evil.test/other');
+    }, /SecurityError/);
+
+    okUserGate.resolve(
+      jsonResponse(200, {
+        id: sub,
+        aud: 'authenticated',
+        role: 'authenticated',
+        email_confirmed_at: '2026-12-04T09:31:00Z',
+      })
+    );
+    await flushMicrotasks(4);
+    assert.equal(hRejectedPush.elements.confirmedPanel.style.display, 'block');
+    assert.deepEqual(logoutsRejectedPush, [`Bearer ${jwtRejectedPush}`]);
   }
 });
 
@@ -1339,9 +1481,70 @@ await runTest('5c. [Session Revocation & >1024 Fingerprints] Best-effort revocat
     assert.equal(revokedOnHide.length, 0);
 
     hHide.triggerPageHide();
+    hHide.triggerPageShow(true);
+    assert.equal(hHide.elements.retryPanel.style.display, 'none');
+    assert.equal(hHide.elements.retryBtn.disabled, true);
+    assert.match(hHide.elements.alertBox.className, /alert-error/);
+    assert.match(hHide.elements.alertBox.textContent, /abandonar esta página/);
     hHide.changeFragment('#error=access_denied');
     await flushMicrotasks();
     assert.deepEqual(revokedOnHide, [`Bearer ${jwtA}`]);
+  }
+
+  // 4a-bis. [Codex BFCache F-02]: ?token_hash loaded -> pagehide + pageshow({ persisted: true }) hides & disables #confirmBtn
+  //         with clear page-leave cancellation alert (never leaving an inert enabled button); already-confirmed state stays intact
+  {
+    const hBfcachePending = createVmHarness({
+      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html?token_hash=${hashA}&type=signup`,
+    });
+    await flushMicrotasks(2);
+    assert.equal(hBfcachePending.elements.confirmActionPanel.style.display, 'block');
+    assert.equal(hBfcachePending.elements.confirmBtn.disabled, false);
+
+    hBfcachePending.triggerPageHide();
+    hBfcachePending.triggerPageShow(true);
+    await flushMicrotasks(2);
+
+    assert.equal(hBfcachePending.elements.confirmActionPanel.style.display, 'none');
+    assert.equal(hBfcachePending.elements.confirmBtn.disabled, true);
+    assert.equal(hBfcachePending.elements.retryPanel.style.display, 'none');
+    assert.equal(hBfcachePending.elements.retryBtn.disabled, true);
+    assert.equal(hBfcachePending.elements.confirmedPanel.style.display, 'none');
+    assert.match(hBfcachePending.elements.alertBox.className, /alert-error/);
+    assert.match(hBfcachePending.elements.alertBox.textContent, /vuelve a abrir el enlace/);
+    await hBfcachePending.elements.confirmBtn.click();
+    assert.equal(hBfcachePending.fetchCalls.length, 0);
+
+    // Already-confirmed terminal state preserved across pagehide + pageshow({ persisted: true })
+    const jwtDone = makeValidStagingJwt({ sub: subA, jti: 'bfcache_done' });
+    const hBfcacheDone = createVmHarness({
+      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwtDone}&type=signup`,
+      fetchHandler: async (url) => {
+        if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
+          return jsonResponse(200, {
+            id: subA,
+            aud: 'authenticated',
+            role: 'authenticated',
+            email_confirmed_at: '2026-12-04T09:32:00Z',
+          });
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          return jsonResponse(204, {});
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    await flushMicrotasks(4);
+    assert.equal(hBfcacheDone.elements.confirmedPanel.style.display, 'block');
+
+    hBfcacheDone.triggerPageHide();
+    hBfcacheDone.triggerPageShow(true);
+    await flushMicrotasks(2);
+    assert.equal(hBfcacheDone.elements.confirmedPanel.style.display, 'block');
+    assert.equal(hBfcacheDone.elements.confirmBtn.disabled, true);
+    assert.equal(hBfcacheDone.elements.retryBtn.disabled, true);
+    assert.match(hBfcacheDone.elements.alertBox.className, /alert-success/);
+    assert.equal(hBfcacheDone.fetchCalls.length, 2);
   }
 
   // 4b. [Codex Cycle 1 F-02]: Accepted implicit session (#access_token + refresh_token) with GET /user pending
@@ -1687,6 +1890,11 @@ if (process.argv.includes('--browser')) {
       if (reqUrl.pathname === '/staging/confirm-signup.html') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(htmlSource);
+        return;
+      }
+      if (reqUrl.pathname === '/away.html') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<!DOCTYPE html><html lang="es"><head><title>Away</title></head><body>Away</body></html>');
         return;
       }
       if (reqUrl.pathname === '/favicon.ico') {
@@ -2173,6 +2381,67 @@ if (process.argv.includes('--browser')) {
       );
       assert.equal(mobileConfirmedMetrics.cspViolations, 0);
       assert.equal(sawRefererOnCrossOrigin, false, 'Cross-origin STAGING requests must omit Referer');
+
+      // Browser Check 7 (Codex BFCache F-02 in real Chromium): ?token_hash -> navigate to /away.html -> Back navigation
+      // Disable CDP Fetch interception during local 127.0.0.1 navigation so Chromium's native BFCache can freeze & restore the page
+      await send('Emulation.clearDeviceMetricsOverride');
+      await send('Fetch.disable');
+      await send('Page.navigate', { url: 'about:blank' });
+      await waitExpr(`window.location.href === 'about:blank'`);
+      await send('Page.navigate', {
+        url: `${baseUrl}/staging/confirm-signup.html?token_hash=abcdef0123456789abcdef0123456789&type=signup`,
+      });
+      await waitExpr(
+        `!document.getElementById('confirmBtn').disabled && getComputedStyle(document.getElementById('confirmActionPanel')).display === 'block'`
+      );
+      await send('Runtime.evaluate', {
+        expression: `
+          window.__bfcacheMarker = true;
+          window.__pageshowPersisted = false;
+          window.addEventListener('pageshow', function (e) {
+            if (e && e.persisted) {
+              window.__pageshowPersisted = true;
+            }
+          });
+        `,
+      });
+
+      await send('Page.navigate', { url: `${baseUrl}/away.html` });
+      await waitExpr(`document.title === 'Away'`);
+
+      const navHistory = await send('Page.getNavigationHistory');
+      const prevEntry = navHistory.entries[navHistory.currentIndex - 1];
+      assert.ok(prevEntry, 'Expected previous navigation history entry for /staging/confirm-signup.html');
+      await send('Page.navigateToHistoryEntry', { entryId: prevEntry.id });
+
+      const restoredDomState = await waitExpr(`(() => {
+        if (window.location.pathname !== '/staging/confirm-signup.html') return null;
+        const alertEl = document.getElementById('alertBox');
+        if (!alertEl || !alertEl.className.includes('alert-error')) return null;
+        return {
+          href: window.location.href,
+          actionDisplay: getComputedStyle(document.getElementById('confirmActionPanel')).display,
+          confirmedDisplay: getComputedStyle(document.getElementById('confirmedPanel')).display,
+          btnDisabled: document.getElementById('confirmBtn').disabled,
+          alertText: alertEl.textContent,
+          bfcacheRestored: Boolean(window.__bfcacheMarker && window.__pageshowPersisted),
+          localLen: window.localStorage.length,
+          sessionLen: window.sessionStorage.length,
+          cookie: document.cookie,
+          cspViolations: window.__cspViolations.length
+        };
+      })()`);
+      assert.equal(restoredDomState.href, `${baseUrl}/staging/confirm-signup.html`);
+      assert.equal(restoredDomState.actionDisplay, 'none');
+      assert.equal(restoredDomState.confirmedDisplay, 'none');
+      assert.equal(restoredDomState.btnDisabled, true);
+      if (restoredDomState.bfcacheRestored) {
+        assert.match(restoredDomState.alertText, /abandonar esta página/);
+      }
+      assert.equal(restoredDomState.localLen, 0);
+      assert.equal(restoredDomState.sessionLen, 0);
+      assert.equal(restoredDomState.cookie, '');
+      assert.equal(restoredDomState.cspViolations, 0);
     } finally {
       try {
         if (ws) ws.close();
