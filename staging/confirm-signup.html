@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-nzKvQbrS1GPnmmXFPzJIjPQ2O9LKJnKHGzkw5KAGkgo='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-amkWNUpt5QQaLfW03HFyByPtaajCk410AfcsE/vKIMQ='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
   <title>Mi Cartera Financiera (ENTORNO STAGING) — Confirmación de Registro</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
@@ -102,8 +102,7 @@
       let currentGeneration = 0;
       let busyGeneration = 0;
       let activeRequestController = null;
-      let activeLogoutController = null;
-      let logoutTokenInFlight = null;
+      const inFlightLogoutControllers = new Map();
       let activeAccessToken = null;
       let expectedUserId = null;
       let pendingTokenHash = null;
@@ -145,6 +144,15 @@
         }
       }
 
+      function consumeOwnedVerifyToken() {
+        if (!sessionIssuedByVerify || !activeAccessToken) {
+          return null;
+        }
+        const token = activeAccessToken;
+        sessionIssuedByVerify = false;
+        return token;
+      }
+
       function clearCredentialsInMemory() {
         activeAccessToken = null;
         expectedUserId = null;
@@ -162,7 +170,11 @@
 
       if (typeof window.addEventListener === 'function') {
         window.addEventListener('pagehide', function () {
+          const abandonedVerifyToken = consumeOwnedVerifyToken();
           beginNewLinkGeneration();
+          if (abandonedVerifyToken) {
+            void revokeSessionBestEffort(abandonedVerifyToken);
+          }
         });
       }
 
@@ -330,11 +342,19 @@
         };
       }
 
+      // Revocación best-effort de sesión efímera conocida por el cliente.
+      // Límite técnico: si una petición /verify abortada llegó a crear sesión en servidor pero nunca
+      // entregó su access_token al navegador, el cliente no puede revocar una credencial que desconoce.
       async function revokeSessionBestEffort(tokenToRevoke) {
-        if (!tokenToRevoke || tokenToRevoke === activeAccessToken) return;
+        if (
+          !tokenToRevoke ||
+          tokenToRevoke === activeAccessToken ||
+          inFlightLogoutControllers.has(tokenToRevoke)
+        ) {
+          return;
+        }
         const logoutController = typeof AbortController === 'function' ? new AbortController() : null;
-        activeLogoutController = logoutController;
-        logoutTokenInFlight = tokenToRevoke;
+        inFlightLogoutControllers.set(tokenToRevoke, logoutController);
         const logoutTimeoutId = logoutController
           ? setTimeout(function () {
               logoutController.abort();
@@ -354,9 +374,8 @@
             if (logoutTimeoutId !== null) {
               clearTimeout(logoutTimeoutId);
             }
-            if (activeLogoutController === logoutController) {
-              activeLogoutController = null;
-              logoutTokenInFlight = null;
+            if (inFlightLogoutControllers.get(tokenToRevoke) === logoutController) {
+              inFlightLogoutControllers.delete(tokenToRevoke);
             }
           });
       }
@@ -486,13 +505,16 @@
 
         const rechecked = parsePlausibleSignupJwtForOrigin(activeAccessToken);
         if (!rechecked || rechecked.sub !== expectedUserId) {
+          const expiredOwnedToken = consumeOwnedVerifyToken();
           rejectTerminal(gen, INVALID_LINK_MESSAGE);
+          if (expiredOwnedToken) {
+            await revokeSessionBestEffort(expiredOwnedToken);
+          }
           return;
         }
 
         const tokenInFlight = activeAccessToken;
         const subInFlight = expectedUserId;
-        const issuedByVerifySnapshot = sessionIssuedByVerify;
 
         busyGeneration = gen;
         confirmActionPanel.style.display = 'none';
@@ -522,9 +544,10 @@
             showAlert(gen, result.message, 'error');
             return;
           }
+          const terminalOwnedToken = consumeOwnedVerifyToken();
           rejectTerminal(gen, result.message);
-          if (issuedByVerifySnapshot && tokenInFlight) {
-            await revokeSessionBestEffort(tokenInFlight);
+          if (terminalOwnedToken) {
+            await revokeSessionBestEffort(terminalOwnedToken);
           }
         } finally {
           if (busyGeneration === gen) {
@@ -551,7 +574,21 @@
 
         try {
           const verifyOutcome = await redeemSignupTokenHash(gen, hashInFlight);
+          const verifyData = verifyOutcome.data;
+          const exchangedToken =
+            verifyOutcome.ok && verifyData && typeof verifyData.access_token === 'string'
+              ? verifyData.access_token.trim()
+              : '';
+          const parsedJwt = exchangedToken ? parsePlausibleSignupJwtForOrigin(exchangedToken) : null;
+
           if (!isCurrentGeneration(gen)) {
+            if (parsedJwt) {
+              if (activeAccessToken === parsedJwt.token) {
+                sessionIssuedByVerify = true;
+              } else {
+                void revokeSessionBestEffort(parsedJwt.token);
+              }
+            }
             return;
           }
 
@@ -573,7 +610,7 @@
           }
 
           if (!verifyOutcome.ok) {
-            const verifyMapped = mapVerifyTokenHashFailure(verifyOutcome.status, verifyOutcome.data);
+            const verifyMapped = mapVerifyTokenHashFailure(verifyOutcome.status, verifyData);
             if (verifyMapped.terminal || !pendingTokenHash) {
               rejectTerminal(gen, verifyMapped.message);
             } else {
@@ -588,12 +625,6 @@
           pendingTokenHash = null;
           confirmActionPanel.style.display = 'none';
 
-          const verifyData = verifyOutcome.data;
-          const exchangedToken =
-            verifyData && typeof verifyData.access_token === 'string'
-              ? verifyData.access_token.trim()
-              : '';
-          const parsedJwt = parsePlausibleSignupJwtForOrigin(exchangedToken);
           if (!parsedJwt) {
             rejectTerminal(
               gen,
@@ -637,8 +668,11 @@
             showAlert(gen, userCheck.message, 'error');
             return;
           }
+          const terminalOwnedToken = consumeOwnedVerifyToken();
           rejectTerminal(gen, userCheck.message);
-          await revokeSessionBestEffort(parsedJwt.token);
+          if (terminalOwnedToken) {
+            await revokeSessionBestEffort(terminalOwnedToken);
+          }
         } finally {
           if (busyGeneration === gen) {
             busyGeneration = 0;
@@ -663,22 +697,7 @@
         }
       }
 
-      function processIncomingLocation() {
-        const rawHash =
-          typeof window.location.hash === 'string' && window.location.hash.startsWith('#')
-            ? window.location.hash.slice(1)
-            : '';
-        const rawSearch =
-          typeof window.location.search === 'string' && window.location.search.startsWith('?')
-            ? window.location.search.slice(1)
-            : '';
-
-        // Limpieza síncrona inmediata de fragmentos y query params en barra de direcciones e historial.
-        scrubLocationBar();
-
-        // Invalida de inmediato cualquier verificación previa, incluso si había una petición en curso.
-        const gen = beginNewLinkGeneration();
-
+      function evaluateIncomingLocation(gen, rawHash, rawSearch, abandonedVerifyToken) {
         confirmBtn.disabled = true;
         confirmBtn.textContent = 'Confirmar correo electrónico';
         confirmActionPanel.style.display = 'none';
@@ -697,7 +716,7 @@
         }
         if (isFramed) {
           rejectTerminal(gen, 'Por seguridad, esta página no puede utilizarse dentro de un marco embebido.');
-          return;
+          return false;
         }
 
         let hashParams;
@@ -707,7 +726,7 @@
           searchParams = new URLSearchParams(rawSearch);
         } catch (_err) {
           rejectTerminal(gen, INVALID_LINK_MESSAGE);
-          return;
+          return false;
         }
 
         const errorVals = hashParams.getAll('error').concat(searchParams.getAll('error'));
@@ -720,7 +739,7 @@
           const singleCode = errorCodeVals.length === 1 ? errorCodeVals[0] : '';
           const singleErr = errorVals.length === 1 ? errorVals[0] : '';
           rejectTerminal(gen, mapInitialLinkError(singleCode, singleErr));
-          return;
+          return false;
         }
 
         // Validación estricta mediante getAll() (política fail-closed).
@@ -751,7 +770,7 @@
           queryTokenTypes.length > 0
         ) {
           rejectTerminal(gen, INVALID_LINK_MESSAGE);
-          return;
+          return false;
         }
 
         // 2. Exigir exactamente UNA credencial en total.
@@ -759,14 +778,14 @@
           hashAccessTokens.length + queryTokenHashes.length + hashTokenHashes.length;
         if (totalCredentials !== 1) {
           rejectTerminal(gen, INVALID_LINK_MESSAGE);
-          return;
+          return false;
         }
 
         // 3. Exigir exactamente UN parámetro type='signup' en la misma ubicación que la credencial.
         const totalTypes = queryTypes.length + hashTypes.length;
         if (totalTypes !== 1) {
           rejectTerminal(gen, INVALID_LINK_MESSAGE);
-          return;
+          return false;
         }
 
         if (hashAccessTokens.length === 1) {
@@ -783,17 +802,27 @@
             !parsed
           ) {
             rejectTerminal(gen, INVALID_LINK_MESSAGE);
-            return;
+            return false;
           }
-          if (logoutTokenInFlight === parsed.token && activeLogoutController) {
+          const pendingLogoutCtrl = inFlightLogoutControllers.get(parsed.token);
+          let rescuedFromInFlightLogout = false;
+          if (pendingLogoutCtrl) {
+            inFlightLogoutControllers.delete(parsed.token);
+            rescuedFromInFlightLogout = true;
             try {
-              activeLogoutController.abort();
+              pendingLogoutCtrl.abort();
             } catch (_err) {}
           }
           activeAccessToken = parsed.token;
           expectedUserId = parsed.sub;
+          const reused =
+            rescuedFromInFlightLogout ||
+            Boolean(abandonedVerifyToken && abandonedVerifyToken === parsed.token);
+          if (reused) {
+            sessionIssuedByVerify = true;
+          }
           verifyActiveAccessToken(gen);
-          return;
+          return reused;
         }
 
         if (hashTokenHashes.length === 1) {
@@ -806,13 +835,13 @@
             !TOKEN_HASH_RE.test(candidateHash)
           ) {
             rejectTerminal(gen, INVALID_LINK_MESSAGE);
-            return;
+            return false;
           }
           // No canjear automáticamente durante la carga inicial para proteger frente a escáneres de enlaces.
           pendingTokenHash = candidateHash;
           confirmBtn.disabled = false;
           confirmActionPanel.style.display = 'block';
-          return;
+          return false;
         }
 
         if (queryTokenHashes.length === 1) {
@@ -825,16 +854,47 @@
             !TOKEN_HASH_RE.test(candidateQueryHash)
           ) {
             rejectTerminal(gen, INVALID_LINK_MESSAGE);
-            return;
+            return false;
           }
           // No canjear automáticamente durante la carga inicial para proteger frente a escáneres de enlaces.
           pendingTokenHash = candidateQueryHash;
           confirmBtn.disabled = false;
           confirmActionPanel.style.display = 'block';
-          return;
+          return false;
         }
 
         rejectTerminal(gen, INVALID_LINK_MESSAGE);
+        return false;
+      }
+
+      function processIncomingLocation() {
+        const rawHash =
+          typeof window.location.hash === 'string' && window.location.hash.startsWith('#')
+            ? window.location.hash.slice(1)
+            : '';
+        const rawSearch =
+          typeof window.location.search === 'string' && window.location.search.startsWith('?')
+            ? window.location.search.slice(1)
+            : '';
+
+        // Limpieza síncrona inmediata de fragmentos y query params en barra de direcciones e historial.
+        scrubLocationBar();
+
+        // Conservar temporalmente en pila cualquier sesión emitida por /verify en la generación sustituida.
+        const abandonedVerifyToken = consumeOwnedVerifyToken();
+
+        // Invalida de inmediato cualquier verificación previa, incluso si había una petición en curso.
+        const gen = beginNewLinkGeneration();
+        const reusedAbandonedToken = evaluateIncomingLocation(
+          gen,
+          rawHash,
+          rawSearch,
+          abandonedVerifyToken
+        );
+
+        if (abandonedVerifyToken && !reusedAbandonedToken) {
+          void revokeSessionBestEffort(abandonedVerifyToken);
+        }
       }
 
       if (typeof window.addEventListener === 'function') {
