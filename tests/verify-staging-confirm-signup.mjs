@@ -85,6 +85,8 @@ function createVmHarness({
   framed = false,
   throwOnReplaceState = false,
   throwOnPushState = false,
+  initialHistoryLength = 1,
+  pushStateNextHistoryLength = null,
   enableNavigationApi = false,
   emitCurrentEntryChange = true,
   scriptTransform = (s) => s,
@@ -110,7 +112,7 @@ function createVmHarness({
   let locPathname = parsedUrl.pathname;
   let locSearch = parsedUrl.search;
   let locHash = parsedUrl.hash;
-  let historyLength = 1;
+  let historyLength = initialHistoryLength;
 
   const emitNavigationApiEvent = (navInit = {}) => {
     if (!enableNavigationApi) return;
@@ -175,7 +177,10 @@ function createVmHarness({
       locSearch = resolved.search;
       locHash = resolved.hash;
       locHref = resolved.href;
-      historyLength += 1;
+      historyLength =
+        typeof pushStateNextHistoryLength === 'number'
+          ? pushStateNextHistoryLength
+          : historyLength + 1;
       emitNavigationApiEvent();
     },
     replaceState(state, title, newUrl) {
@@ -1043,6 +1048,30 @@ await runTest('4. [Single-Link Invalidation & Implicit Revocation] Pending GET /
     assert.match(hIrreversible.elements.alertBox.className, /alert-error/);
     await hIrreversible.elements.confirmBtn.click();
     assert.equal(hIrreversible.fetchCalls.length, 0);
+  }
+
+  // [Truncated forward history on same-URL pushState (history.length: 4 -> 3)]:
+  // MUST NOT update initialHistoryLength, MUST immediately reconcile & disable #confirmBtn with error
+  for (const enableNav of [false, true]) {
+    const hTruncated = createVmHarness({
+      url: 'https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html?token_hash=trunc_hash_0123456789abcdef&type=signup',
+      initialHistoryLength: 4,
+      pushStateNextHistoryLength: 3,
+      enableNavigationApi: enableNav,
+    });
+    await flushMicrotasks(2);
+    assert.equal(hTruncated.elements.confirmBtn.disabled, false);
+
+    hTruncated.windowObj.history.pushState({ step: 2 }, '', hTruncated.locationObj.href);
+    // Checked immediately (and after microtasks): #confirmBtn disabled and invalidation error shown
+    assert.equal(hTruncated.windowObj.history.length, 3);
+    assert.equal(hTruncated.elements.confirmActionPanel.style.display, 'none');
+    assert.equal(hTruncated.elements.confirmBtn.disabled, true);
+    assert.match(hTruncated.elements.alertBox.className, /alert-error/);
+    await flushMicrotasks(4);
+    assert.equal(hTruncated.elements.confirmBtn.disabled, true);
+    await hTruncated.elements.confirmBtn.click();
+    assert.equal(hTruncated.fetchCalls.length, 0);
   }
 });
 
