@@ -403,6 +403,25 @@ await runTest('2. [Codex Finding 1 - Negative] User with phone_confirmed_at + co
       confirmed_at: '2026-12-04T08:00:00Z',
       email_confirmed_at: '0001-01-01T00:00:00Z',
     },
+    ...[
+      '2025-02-30T12:00:00Z',
+      '2025-02-29T12:00:00Z',
+      '2100-02-29T12:00:00Z',
+      '2025-04-31T12:00:00Z',
+      '2025-00-15T12:00:00Z',
+      '2025-13-15T12:00:00Z',
+      '2025-03-00T12:00:00Z',
+      '2025-03-15T24:00:00Z',
+      '2025-03-15T12:60:00Z',
+      '2025-03-15T12:00:60Z',
+      '2025-03-15T12:00:00+24:00',
+      '2025-03-15T12:00:00+01:60',
+    ].map((impossibleTimestamp) => ({
+      id: sub,
+      aud: 'authenticated',
+      role: 'authenticated',
+      email_confirmed_at: impossibleTimestamp,
+    })),
   ];
 
   // A) Implicit flow (#access_token -> GET /auth/v1/user)
@@ -423,32 +442,42 @@ await runTest('2. [Codex Finding 1 - Negative] User with phone_confirmed_at + co
     );
   }
 
-  // B) Scanner-safe flow (#token_hash -> POST /auth/v1/verify with inline user)
-  const hVerifyInline = createVmHarness({
-    url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#token_hash=${tokenHash}&type=signup`,
-    fetchHandler: async (url) => {
-      if (url === `${STAGING_ORIGIN}/auth/v1/verify`) {
-        return jsonResponse(200, {
-          access_token: jwt,
-          token_type: 'bearer',
-          user: unconfirmedEmailVariants[0],
-        });
-      }
-      if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
-        return jsonResponse(204, {});
-      }
-      throw new Error(`Unexpected URL: ${url}`);
+  // B) Scanner-safe flow (#token_hash -> POST /auth/v1/verify with inline user, including impossible calendar date)
+  for (const inlineBadUser of [
+    unconfirmedEmailVariants[0],
+    {
+      id: sub,
+      aud: 'authenticated',
+      role: 'authenticated',
+      email_confirmed_at: '2025-02-30T12:00:00Z',
     },
-  });
-  await flushMicrotasks();
-  await hVerifyInline.elements.confirmBtn.click();
-  await flushMicrotasks();
-  assert.equal(hVerifyInline.elements.confirmedPanel.style.display, 'none');
-  assert.match(hVerifyInline.elements.alertBox.className, /alert-error/);
-  assert.equal(
-    hVerifyInline.elements.alertBox.textContent.includes('Correo electrónico confirmado con éxito'),
-    false
-  );
+  ]) {
+    const hVerifyInline = createVmHarness({
+      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#token_hash=${tokenHash}&type=signup`,
+      fetchHandler: async (url) => {
+        if (url === `${STAGING_ORIGIN}/auth/v1/verify`) {
+          return jsonResponse(200, {
+            access_token: jwt,
+            token_type: 'bearer',
+            user: inlineBadUser,
+          });
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          return jsonResponse(204, {});
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    await flushMicrotasks();
+    await hVerifyInline.elements.confirmBtn.click();
+    await flushMicrotasks();
+    assert.equal(hVerifyInline.elements.confirmedPanel.style.display, 'none');
+    assert.match(hVerifyInline.elements.alertBox.className, /alert-error/);
+    assert.equal(
+      hVerifyInline.elements.alertBox.textContent.includes('Correo electrónico confirmado con éxito'),
+      false
+    );
+  }
 
   // C) Scanner-safe flow (?token_hash -> POST /auth/v1/verify without inline user -> GET /auth/v1/user)
   const hVerifyFallback = createVmHarness({
@@ -515,6 +544,28 @@ await runTest('3. [Codex Finding 1 - Positive] Valid email_confirmed_at with leg
   );
   assert.equal(h.elements.alertBox.textContent.includes('investor@example.com'), false);
   assert.equal(h.fetchCalls.length, 2);
+
+  // Leap-year date (2024-02-29) and valid numeric offset succeed
+  const hLeap = createVmHarness({
+    url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwt}&type=signup`,
+    fetchHandler: async (url) => {
+      if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
+        return jsonResponse(200, {
+          id: sub,
+          aud: 'authenticated',
+          role: 'authenticated',
+          email_confirmed_at: '2024-02-29T12:00:00.123456+01:00',
+        });
+      }
+      if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+        return jsonResponse(204, {});
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+  await flushMicrotasks();
+  assert.equal(hLeap.elements.confirmedPanel.style.display, 'block');
+  assert.match(hLeap.elements.alertBox.className, /alert-success/);
 });
 
 // ============================================================================
@@ -1115,6 +1166,132 @@ await runTest('5b. [Codex /verify Session Revocation] Late /verify, abandoned GE
     await flushMicrotasks();
     assert.deepEqual(revokedShared2, [`Bearer ${jwtA}`]);
   }
+
+  // --- Shared-token regression 3 (Codex F2): A /verify pending -> B confirms & COMPLETES logout -> late A /verify MUST NOT send 2nd logout ---
+  for (const includeInlineUser of [true, false]) {
+    const verifyGateCompleted = createDeferred();
+    const revokedCompleted = [];
+
+    const hCompleted = createVmHarness({
+      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#token_hash=${hashA}&type=signup`,
+      fetchHandler: async (url, opts) => {
+        if (url === `${STAGING_ORIGIN}/auth/v1/verify`) {
+          return verifyGateCompleted.promise;
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
+          assert.equal(opts.headers.Authorization, `Bearer ${jwtA}`);
+          return jsonResponse(200, {
+            id: subA,
+            aud: 'authenticated',
+            role: 'authenticated',
+            email_confirmed_at: '2026-12-04T08:23:00Z',
+          });
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          revokedCompleted.push(opts.headers.Authorization);
+          return jsonResponse(204, {});
+        }
+        throw new Error(`Unexpected call: ${url}`);
+      },
+    });
+    await flushMicrotasks(2);
+    const pPendingVerify = hCompleted.elements.confirmBtn.click();
+    await flushMicrotasks(2);
+    assert.equal(revokedCompleted.length, 0);
+
+    // Link B reuses jwtA, confirms GET /user, and COMPLETES its POST /logout BEFORE A's /verify responds
+    hCompleted.changeFragment(`#access_token=${jwtA}&type=signup`);
+    await flushMicrotasks(8);
+    assert.equal(hCompleted.elements.confirmedPanel.style.display, 'block');
+    assert.deepEqual(revokedCompleted, [`Bearer ${jwtA}`]);
+
+    // Now A's /verify responds 200 OK with the same jwtA -> total POST /logout count MUST remain 1 (never 2)
+    verifyGateCompleted.resolve(
+      jsonResponse(
+        200,
+        includeInlineUser
+          ? {
+              access_token: jwtA,
+              token_type: 'bearer',
+              user: {
+                id: subA,
+                aud: 'authenticated',
+                role: 'authenticated',
+                email_confirmed_at: '2026-12-04T08:23:00Z',
+              },
+            }
+          : { access_token: jwtA, token_type: 'bearer' }
+      )
+    );
+    await pPendingVerify;
+    await flushMicrotasks(8);
+    assert.deepEqual(
+      revokedCompleted,
+      [`Bearer ${jwtA}`],
+      'Completed logout of shared token must never be duplicated by late /verify'
+    );
+    assert.equal(hCompleted.elements.confirmedPanel.style.display, 'block');
+    assert.match(hCompleted.elements.alertBox.className, /alert-success/);
+  }
+
+  // --- Shared-token regression 4: In-flight logout rescued by new link while /verify is pending still revokes once after rescue ---
+  {
+    const verifyGateRescue = createDeferred();
+    const logoutGate1 = createDeferred();
+    let logoutAttempt = 0;
+    let firstLogoutSignal = null;
+    let completedLogouts = 0;
+
+    const hRescue = createVmHarness({
+      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#token_hash=${hashA}&type=signup`,
+      fetchHandler: async (url, opts) => {
+        if (url === `${STAGING_ORIGIN}/auth/v1/verify`) {
+          return verifyGateRescue.promise;
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
+          return jsonResponse(200, {
+            id: subA,
+            aud: 'authenticated',
+            role: 'authenticated',
+            email_confirmed_at: '2026-12-04T08:24:00Z',
+          });
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          logoutAttempt += 1;
+          if (logoutAttempt === 1) {
+            firstLogoutSignal = opts.signal;
+            return logoutGate1.promise;
+          }
+          completedLogouts += 1;
+          return jsonResponse(204, {});
+        }
+        throw new Error(`Unexpected call: ${url}`);
+      },
+    });
+    await flushMicrotasks(2);
+    const pVerifyRescue = hRescue.elements.confirmBtn.click();
+    await flushMicrotasks(2);
+
+    // Link B confirms and starts POST /logout #1 (held in flight)
+    hRescue.changeFragment(`#access_token=${jwtA}&type=signup`);
+    await flushMicrotasks(6);
+    assert.equal(logoutAttempt, 1);
+
+    // Link C reuses jwtA while POST /logout #1 is still in flight -> aborts & rescues #1, then confirms and completes POST /logout #2
+    hRescue.changeFragment(`#access_token=${jwtA}&type=signup`);
+    assert.equal(Boolean(firstLogoutSignal && firstLogoutSignal.aborted), true);
+    logoutGate1.reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    await flushMicrotasks(8);
+    assert.equal(logoutAttempt, 2);
+    assert.equal(completedLogouts, 1);
+
+    // Late /verify of A with jwtA must NOT trigger a 3rd logout attempt
+    verifyGateRescue.resolve(jsonResponse(200, { access_token: jwtA, token_type: 'bearer' }));
+    await pVerifyRescue;
+    await flushMicrotasks(6);
+    assert.equal(logoutAttempt, 2);
+    assert.equal(completedLogouts, 1);
+  }
 });
 
 // ============================================================================
@@ -1475,12 +1652,19 @@ if (process.argv.includes('--browser')) {
                     confirmed_at: '2026-12-04T08:00:00Z',
                     email_confirmed_at: null,
                   }
-                : {
-                    id: sub,
-                    aud: 'authenticated',
-                    role: 'authenticated',
-                    email_confirmed_at: '2026-12-04T08:09:00Z',
-                  };
+                : mode === 'impossible_date'
+                  ? {
+                      id: sub,
+                      aud: 'authenticated',
+                      role: 'authenticated',
+                      email_confirmed_at: '2025-02-30T12:00:00Z',
+                    }
+                  : {
+                      id: sub,
+                      aud: 'authenticated',
+                      role: 'authenticated',
+                      email_confirmed_at: '2026-12-04T08:09:00Z',
+                    };
           } else if (reqUrl.includes('/auth/v1/logout')) {
             const authHeader =
               ev.request.headers.Authorization || ev.request.headers.authorization || '';
@@ -1516,6 +1700,29 @@ if (process.argv.includes('--browser')) {
       assert.equal(phoneState.confirmedDisplay, 'none');
       assert.equal(phoneState.alertText.includes('Correo electrónico confirmado con éxito'), false);
       assert.equal(phoneState.cspViolations, 0);
+
+      // Browser Check 1b: Impossible calendar date (2025-02-30T12:00:00Z) MUST fail closed in real Chrome
+      await send('Page.navigate', { url: 'about:blank' });
+      await waitExpr(`window.location.href === 'about:blank'`);
+      mode = 'impossible_date';
+      await send('Page.navigate', {
+        url: `${baseUrl}/staging/confirm-signup.html#access_token=${validJwt}&type=signup`,
+      });
+      const impossibleDateState = await waitExpr(`(() => {
+        const alertEl = document.getElementById('alertBox');
+        if (!alertEl || !alertEl.className.includes('alert-error')) return null;
+        return {
+          confirmedDisplay: getComputedStyle(document.getElementById('confirmedPanel')).display,
+          alertText: alertEl.textContent,
+          cspViolations: window.__cspViolations.length
+        };
+      })()`);
+      assert.equal(impossibleDateState.confirmedDisplay, 'none');
+      assert.equal(
+        impossibleDateState.alertText.includes('Correo electrónico confirmado con éxito'),
+        false
+      );
+      assert.equal(impossibleDateState.cspViolations, 0);
 
       // Browser Check 2: Pending GET /user -> #error=access_denied -> release 200 OK keeps error
       await send('Page.navigate', { url: 'about:blank' });

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-amkWNUpt5QQaLfW03HFyByPtaajCk410AfcsE/vKIMQ='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-2mov4ESBJoOKSmPHKPDX/40XDZkf5tnOpib4Sdaf6qw='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
   <title>Mi Cartera Financiera (ENTORNO STAGING) — Confirmación de Registro</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
@@ -86,7 +86,17 @@
       const BASE64URL_SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
       const TOKEN_HASH_RE = /^[A-Za-z0-9_-]{20,128}$/;
       const ISO_TIMESTAMP_RE =
-        /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}(?::?\d{2})?)$/i;
+        /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(\.\d+)?(?:Z|([+-])(\d{2})(?::?(\d{2}))?)$/i;
+      const SHA256_K = new Uint32Array([
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+      ]);
 
       const INVALID_LINK_MESSAGE =
         'Enlace de confirmación no válido o expirado. Si ya confirmaste tu correo, abre App Financiera (STG) e inicia sesión; en caso contrario, solicita de nuevo el registro desde la aplicación.';
@@ -101,13 +111,136 @@
       // Identificador monotónico del enlace vigente para invalidar operaciones asíncronas obsoletas.
       let currentGeneration = 0;
       let busyGeneration = 0;
+      let pendingVerifyCount = 0;
       let activeRequestController = null;
       const inFlightLogoutControllers = new Map();
+      const revokedTokenFingerprints = new Set();
       let activeAccessToken = null;
       let expectedUserId = null;
       let pendingTokenHash = null;
       let sessionIssuedByVerify = false;
       let isScrubbingLocation = false;
+
+      // Huella SHA-256 síncrona para deduplicar revocaciones sin retener el JWT en claro.
+      function sha256Hex(input) {
+        const bytes = [];
+        for (let i = 0; i < input.length; i += 1) {
+          let code = input.charCodeAt(i);
+          if (code < 0x80) {
+            bytes.push(code);
+          } else if (code < 0x800) {
+            bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+          } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < input.length) {
+            const low = input.charCodeAt(i + 1);
+            if (low >= 0xdc00 && low <= 0xdfff) {
+              code = 0x10000 + (((code & 0x3ff) << 10) | (low & 0x3ff));
+              i += 1;
+              bytes.push(
+                0xf0 | (code >> 18),
+                0x80 | ((code >> 12) & 0x3f),
+                0x80 | ((code >> 6) & 0x3f),
+                0x80 | (code & 0x3f)
+              );
+            } else {
+              bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+            }
+          } else {
+            bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+          }
+        }
+
+        const bitLen = bytes.length * 8;
+        bytes.push(0x80);
+        while (bytes.length % 64 !== 56) {
+          bytes.push(0);
+        }
+        const hiBits = Math.floor(bitLen / 0x100000000);
+        const loBits = bitLen >>> 0;
+        bytes.push(
+          (hiBits >>> 24) & 0xff,
+          (hiBits >>> 16) & 0xff,
+          (hiBits >>> 8) & 0xff,
+          hiBits & 0xff,
+          (loBits >>> 24) & 0xff,
+          (loBits >>> 16) & 0xff,
+          (loBits >>> 8) & 0xff,
+          loBits & 0xff
+        );
+
+        let h0 = 0x6a09e667;
+        let h1 = 0xbb67ae85;
+        let h2 = 0x3c6ef372;
+        let h3 = 0xa54ff53a;
+        let h4 = 0x510e527f;
+        let h5 = 0x9b05688c;
+        let h6 = 0x1f83d9ab;
+        let h7 = 0x5be0cd19;
+        const w = new Uint32Array(64);
+
+        for (let offset = 0; offset < bytes.length; offset += 64) {
+          for (let i = 0; i < 16; i += 1) {
+            const j = offset + i * 4;
+            w[i] =
+              ((bytes[j] << 24) | (bytes[j + 1] << 16) | (bytes[j + 2] << 8) | bytes[j + 3]) >>> 0;
+          }
+          for (let i = 16; i < 64; i += 1) {
+            const v1 = w[i - 15];
+            const s0 = (((v1 >>> 7) | (v1 << 25)) ^ ((v1 >>> 18) | (v1 << 14)) ^ (v1 >>> 3)) >>> 0;
+            const v2 = w[i - 2];
+            const s1 = (((v2 >>> 17) | (v2 << 15)) ^ ((v2 >>> 19) | (v2 << 13)) ^ (v2 >>> 10)) >>> 0;
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+          }
+
+          let a = h0;
+          let b = h1;
+          let c = h2;
+          let d = h3;
+          let e = h4;
+          let f = h5;
+          let g = h6;
+          let h = h7;
+          for (let i = 0; i < 64; i += 1) {
+            const sum1 =
+              (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) >>> 0;
+            const ch = ((e & f) ^ (~e & g)) >>> 0;
+            const temp1 = (h + sum1 + ch + SHA256_K[i] + w[i]) >>> 0;
+            const sum0 =
+              (((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) >>> 0;
+            const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+            const temp2 = (sum0 + maj) >>> 0;
+
+            h = g;
+            g = f;
+            f = e;
+            e = (d + temp1) >>> 0;
+            d = c;
+            c = b;
+            b = a;
+            a = (temp1 + temp2) >>> 0;
+          }
+
+          h0 = (h0 + a) >>> 0;
+          h1 = (h1 + b) >>> 0;
+          h2 = (h2 + c) >>> 0;
+          h3 = (h3 + d) >>> 0;
+          h4 = (h4 + e) >>> 0;
+          h5 = (h5 + f) >>> 0;
+          h6 = (h6 + g) >>> 0;
+          h7 = (h7 + h) >>> 0;
+        }
+
+        return [h0, h1, h2, h3, h4, h5, h6, h7]
+          .map(function (v) {
+            return v.toString(16).padStart(8, '0');
+          })
+          .join('');
+      }
+
+      function clearRevokedFingerprintsIfIdle() {
+        if (pendingVerifyCount === 0 && inFlightLogoutControllers.size === 0) {
+          revokedTokenFingerprints.clear();
+        }
+      }
 
       function isCurrentGeneration(gen) {
         return gen === currentGeneration;
@@ -264,21 +397,65 @@
         return { token: trimmed, sub: sub };
       }
 
-      // Exige expresamente email_confirmed_at ISO-8601 válido; no acepta confirmed_at ni phone_confirmed_at.
+      function isValidConfirmedTimestamp(rawValue) {
+        if (typeof rawValue !== 'string') return false;
+        const trimmed = rawValue.trim();
+        if (!trimmed) return false;
+        const match = ISO_TIMESTAMP_RE.exec(trimmed);
+        if (!match) return false;
+
+        const year = Number(match[1]);
+        const month = Number(match[2]);
+        const day = Number(match[3]);
+        const hour = Number(match[4]);
+        const minute = Number(match[5]);
+        const second = Number(match[6]);
+
+        if (month < 1 || month > 12) return false;
+        const isLeapYear = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+        const daysInMonth =
+          month === 2
+            ? isLeapYear
+              ? 29
+              : 28
+            : month === 4 || month === 6 || month === 9 || month === 11
+              ? 30
+              : 31;
+        if (day < 1 || day > daysInMonth) return false;
+        if (hour > 23 || minute > 59 || second > 59) return false;
+
+        if (match[8]) {
+          const offsetHour = Number(match[9]);
+          const offsetMinute = match[10] !== undefined ? Number(match[10]) : 0;
+          if (offsetHour > 23 || offsetMinute > 59) return false;
+        }
+
+        const normalizedIso =
+          match[1] +
+          '-' +
+          match[2] +
+          '-' +
+          match[3] +
+          'T' +
+          match[4] +
+          ':' +
+          match[5] +
+          ':' +
+          match[6] +
+          (match[7] ? match[7].slice(0, 4).padEnd(4, '0') : '') +
+          (match[8] ? match[8] + match[9] + ':' + (match[10] || '00') : 'Z');
+        const parsedMs = Date.parse(normalizedIso);
+        return Number.isFinite(parsedMs) && parsedMs > 0;
+      }
+
+      // Exige expresamente email_confirmed_at ISO-8601 con fecha real de calendario; no acepta confirmed_at ni phone_confirmed_at.
       function isConfirmedStagingUser(userObj, expectedSub) {
         if (!userObj || typeof userObj !== 'object') return false;
         const id = typeof userObj.id === 'string' ? userObj.id.trim() : '';
         if (!id || !expectedSub || id !== expectedSub) return false;
         if (userObj.role !== undefined && userObj.role !== 'authenticated') return false;
         if (!isAllowedAudience(userObj.aud)) return false;
-        const emailConfirmedAt =
-          typeof userObj.email_confirmed_at === 'string'
-            ? userObj.email_confirmed_at.trim()
-            : '';
-        if (!emailConfirmedAt || !ISO_TIMESTAMP_RE.test(emailConfirmedAt)) return false;
-        const parsedMs = Date.parse(emailConfirmedAt);
-        if (!Number.isFinite(parsedMs) || parsedMs <= 0) return false;
-        return true;
+        return isValidConfirmedTimestamp(userObj.email_confirmed_at);
       }
 
       function extractErrorCode(responseBody) {
@@ -346,15 +523,22 @@
       // Límite técnico: si una petición /verify abortada llegó a crear sesión en servidor pero nunca
       // entregó su access_token al navegador, el cliente no puede revocar una credencial que desconoce.
       async function revokeSessionBestEffort(tokenToRevoke) {
+        if (!tokenToRevoke || tokenToRevoke === activeAccessToken) {
+          return;
+        }
+        const tokenFingerprint = sha256Hex(tokenToRevoke);
         if (
-          !tokenToRevoke ||
-          tokenToRevoke === activeAccessToken ||
-          inFlightLogoutControllers.has(tokenToRevoke)
+          inFlightLogoutControllers.has(tokenFingerprint) ||
+          revokedTokenFingerprints.has(tokenFingerprint)
         ) {
           return;
         }
+        if (pendingVerifyCount > 0) {
+          revokedTokenFingerprints.add(tokenFingerprint);
+        }
         const logoutController = typeof AbortController === 'function' ? new AbortController() : null;
-        inFlightLogoutControllers.set(tokenToRevoke, logoutController);
+        const logoutEntry = { controller: logoutController };
+        inFlightLogoutControllers.set(tokenFingerprint, logoutEntry);
         const logoutTimeoutId = logoutController
           ? setTimeout(function () {
               logoutController.abort();
@@ -374,8 +558,13 @@
             if (logoutTimeoutId !== null) {
               clearTimeout(logoutTimeoutId);
             }
-            if (inFlightLogoutControllers.get(tokenToRevoke) === logoutController) {
-              inFlightLogoutControllers.delete(tokenToRevoke);
+            if (inFlightLogoutControllers.get(tokenFingerprint) === logoutEntry) {
+              inFlightLogoutControllers.delete(tokenFingerprint);
+              if (pendingVerifyCount > 0) {
+                revokedTokenFingerprints.add(tokenFingerprint);
+              } else {
+                clearRevokedFingerprintsIfIdle();
+              }
             }
           });
       }
@@ -573,23 +762,32 @@
         confirmBtn.textContent = 'Confirmando correo...';
 
         try {
-          const verifyOutcome = await redeemSignupTokenHash(gen, hashInFlight);
-          const verifyData = verifyOutcome.data;
-          const exchangedToken =
-            verifyOutcome.ok && verifyData && typeof verifyData.access_token === 'string'
-              ? verifyData.access_token.trim()
-              : '';
-          const parsedJwt = exchangedToken ? parsePlausibleSignupJwtForOrigin(exchangedToken) : null;
+          let verifyOutcome;
+          let verifyData;
+          let parsedJwt = null;
+          pendingVerifyCount += 1;
+          try {
+            verifyOutcome = await redeemSignupTokenHash(gen, hashInFlight);
+            verifyData = verifyOutcome.data;
+            const exchangedToken =
+              verifyOutcome.ok && verifyData && typeof verifyData.access_token === 'string'
+                ? verifyData.access_token.trim()
+                : '';
+            parsedJwt = exchangedToken ? parsePlausibleSignupJwtForOrigin(exchangedToken) : null;
 
-          if (!isCurrentGeneration(gen)) {
-            if (parsedJwt) {
-              if (activeAccessToken === parsedJwt.token) {
-                sessionIssuedByVerify = true;
-              } else {
-                void revokeSessionBestEffort(parsedJwt.token);
+            if (!isCurrentGeneration(gen)) {
+              if (parsedJwt) {
+                if (activeAccessToken === parsedJwt.token) {
+                  sessionIssuedByVerify = true;
+                } else {
+                  void revokeSessionBestEffort(parsedJwt.token);
+                }
               }
+              return;
             }
-            return;
+          } finally {
+            pendingVerifyCount -= 1;
+            clearRevokedFingerprintsIfIdle();
           }
 
           if (verifyOutcome.networkError) {
@@ -804,14 +1002,18 @@
             rejectTerminal(gen, INVALID_LINK_MESSAGE);
             return false;
           }
-          const pendingLogoutCtrl = inFlightLogoutControllers.get(parsed.token);
+          const parsedFingerprint = sha256Hex(parsed.token);
+          const pendingLogoutEntry = inFlightLogoutControllers.get(parsedFingerprint);
           let rescuedFromInFlightLogout = false;
-          if (pendingLogoutCtrl) {
-            inFlightLogoutControllers.delete(parsed.token);
+          if (pendingLogoutEntry) {
+            inFlightLogoutControllers.delete(parsedFingerprint);
+            revokedTokenFingerprints.delete(parsedFingerprint);
             rescuedFromInFlightLogout = true;
-            try {
-              pendingLogoutCtrl.abort();
-            } catch (_err) {}
+            if (pendingLogoutEntry.controller) {
+              try {
+                pendingLogoutEntry.controller.abort();
+              } catch (_err) {}
+            }
           }
           activeAccessToken = parsed.token;
           expectedUserId = parsed.sub;
