@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-v/HPhHE7VcR8CtVvXLNBIieJc5ZDPO3+uAOyrwCqeeQ='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-nzKvQbrS1GPnmmXFPzJIjPQ2O9LKJnKHGzkw5KAGkgo='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
   <title>Mi Cartera Financiera (ENTORNO STAGING) — Confirmación de Registro</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
@@ -85,6 +85,8 @@
       const LOGOUT_TIMEOUT_MS = 5000;
       const BASE64URL_SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
       const TOKEN_HASH_RE = /^[A-Za-z0-9_-]{20,128}$/;
+      const ISO_TIMESTAMP_RE =
+        /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}(?::?\d{2})?)$/i;
 
       const INVALID_LINK_MESSAGE =
         'Enlace de confirmación no válido o expirado. Si ya confirmaste tu correo, abre App Financiera (STG) e inicia sesión; en caso contrario, solicita de nuevo el registro desde la aplicación.';
@@ -96,24 +98,76 @@
       const retryBtn = document.getElementById('retryBtn');
       const confirmedPanel = document.getElementById('confirmedPanel');
 
+      // Identificador monotónico del enlace vigente para invalidar operaciones asíncronas obsoletas.
+      let currentGeneration = 0;
+      let busyGeneration = 0;
+      let activeRequestController = null;
+      let activeLogoutController = null;
+      let logoutTokenInFlight = null;
       let activeAccessToken = null;
       let expectedUserId = null;
       let pendingTokenHash = null;
       let sessionIssuedByVerify = false;
-      let isBusy = false;
+      let isScrubbingLocation = false;
 
-      function clearEphemeralCredentials() {
+      function isCurrentGeneration(gen) {
+        return gen === currentGeneration;
+      }
+
+      function abortActiveRequest() {
+        const controller = activeRequestController;
+        activeRequestController = null;
+        if (controller) {
+          try {
+            controller.abort();
+          } catch (_err) {
+            // Ignorar si el controlador ya finalizó
+          }
+        }
+      }
+
+      function createTrackedController(gen) {
+        if (typeof AbortController !== 'function') return null;
+        const controller = new AbortController();
+        if (isCurrentGeneration(gen)) {
+          activeRequestController = controller;
+        } else {
+          try {
+            controller.abort();
+          } catch (_err) {}
+        }
+        return controller;
+      }
+
+      function releaseTrackedController(controller) {
+        if (controller && activeRequestController === controller) {
+          activeRequestController = null;
+        }
+      }
+
+      function clearCredentialsInMemory() {
         activeAccessToken = null;
         expectedUserId = null;
         pendingTokenHash = null;
         sessionIssuedByVerify = false;
       }
 
-      if (typeof window.addEventListener === 'function') {
-        window.addEventListener('pagehide', clearEphemeralCredentials);
+      function beginNewLinkGeneration() {
+        currentGeneration += 1;
+        busyGeneration = 0;
+        abortActiveRequest();
+        clearCredentialsInMemory();
+        return currentGeneration;
       }
 
-      function showAlert(msg, kind) {
+      if (typeof window.addEventListener === 'function') {
+        window.addEventListener('pagehide', function () {
+          beginNewLinkGeneration();
+        });
+      }
+
+      function showAlert(gen, msg, kind) {
+        if (!isCurrentGeneration(gen)) return;
         const variant =
           kind === 'success'
             ? 'alert-success'
@@ -126,14 +180,17 @@
         alertBox.style.display = 'block';
       }
 
-      function rejectTerminal(msg) {
-        clearEphemeralCredentials();
+      function rejectTerminal(gen, msg) {
+        if (!isCurrentGeneration(gen)) return;
+        clearCredentialsInMemory();
         confirmBtn.disabled = true;
+        confirmBtn.textContent = 'Confirmar correo electrónico';
         confirmActionPanel.style.display = 'none';
         retryBtn.disabled = true;
+        retryBtn.textContent = 'Reintentar verificación';
         retryPanel.style.display = 'none';
         confirmedPanel.style.display = 'none';
-        showAlert(msg || INVALID_LINK_MESSAGE, 'error');
+        showAlert(gen, msg || INVALID_LINK_MESSAGE, 'error');
       }
 
       function decodeBase64UrlJson(segment) {
@@ -195,19 +252,20 @@
         return { token: trimmed, sub: sub };
       }
 
+      // Exige expresamente email_confirmed_at ISO-8601 válido; no acepta confirmed_at ni phone_confirmed_at.
       function isConfirmedStagingUser(userObj, expectedSub) {
         if (!userObj || typeof userObj !== 'object') return false;
         const id = typeof userObj.id === 'string' ? userObj.id.trim() : '';
-        if (!id || (expectedSub && id !== expectedSub)) return false;
+        if (!id || !expectedSub || id !== expectedSub) return false;
         if (userObj.role !== undefined && userObj.role !== 'authenticated') return false;
         if (!isAllowedAudience(userObj.aud)) return false;
-        const confirmedAt =
-          typeof userObj.email_confirmed_at === 'string' && userObj.email_confirmed_at.trim()
+        const emailConfirmedAt =
+          typeof userObj.email_confirmed_at === 'string'
             ? userObj.email_confirmed_at.trim()
-            : typeof userObj.confirmed_at === 'string' && userObj.confirmed_at.trim()
-              ? userObj.confirmed_at.trim()
-              : '';
-        if (!confirmedAt || Number.isNaN(Date.parse(confirmedAt))) return false;
+            : '';
+        if (!emailConfirmedAt || !ISO_TIMESTAMP_RE.test(emailConfirmedAt)) return false;
+        const parsedMs = Date.parse(emailConfirmedAt);
+        if (!Number.isFinite(parsedMs) || parsedMs <= 0) return false;
         return true;
       }
 
@@ -273,8 +331,10 @@
       }
 
       async function revokeSessionBestEffort(tokenToRevoke) {
-        if (!tokenToRevoke) return;
+        if (!tokenToRevoke || tokenToRevoke === activeAccessToken) return;
         const logoutController = typeof AbortController === 'function' ? new AbortController() : null;
+        activeLogoutController = logoutController;
+        logoutTokenInFlight = tokenToRevoke;
         const logoutTimeoutId = logoutController
           ? setTimeout(function () {
               logoutController.abort();
@@ -294,22 +354,29 @@
             if (logoutTimeoutId !== null) {
               clearTimeout(logoutTimeoutId);
             }
+            if (activeLogoutController === logoutController) {
+              activeLogoutController = null;
+              logoutTokenInFlight = null;
+            }
           });
       }
 
-      async function finalizeConfirmationSuccess(tokenToRevoke) {
-        clearEphemeralCredentials();
+      async function finalizeConfirmationSuccess(gen, tokenToRevoke) {
+        if (!isCurrentGeneration(gen)) return;
+        clearCredentialsInMemory();
         confirmBtn.disabled = true;
+        confirmBtn.textContent = 'Confirmar correo electrónico';
         confirmActionPanel.style.display = 'none';
         retryBtn.disabled = true;
+        retryBtn.textContent = 'Reintentar verificación';
         retryPanel.style.display = 'none';
         confirmedPanel.style.display = 'block';
-        showAlert('Correo electrónico confirmado con éxito en STAGING.', 'success');
+        showAlert(gen, 'Correo electrónico confirmado con éxito en STAGING.', 'success');
         await revokeSessionBestEffort(tokenToRevoke);
       }
 
-      async function fetchAndVerifyUserWithToken(token, expectedSub) {
-        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      async function fetchAndVerifyUserWithToken(gen, token, expectedSub) {
+        const controller = createTrackedController(gen);
         const timeoutId = controller
           ? setTimeout(function () {
               controller.abort();
@@ -359,11 +426,12 @@
           if (timeoutId !== null) {
             clearTimeout(timeoutId);
           }
+          releaseTrackedController(controller);
         }
       }
 
-      async function redeemSignupTokenHash(tokenHash) {
-        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      async function redeemSignupTokenHash(gen, tokenHash) {
+        const controller = createTrackedController(gen);
         const timeoutId = controller
           ? setTimeout(function () {
               controller.abort();
@@ -407,78 +475,95 @@
           if (timeoutId !== null) {
             clearTimeout(timeoutId);
           }
+          releaseTrackedController(controller);
         }
       }
 
-      async function verifyActiveAccessToken() {
-        if (isBusy || !activeAccessToken || !expectedUserId) return;
-
-        const rechecked = parsePlausibleSignupJwtForOrigin(activeAccessToken);
-        if (!rechecked || rechecked.sub !== expectedUserId) {
-          rejectTerminal(INVALID_LINK_MESSAGE);
+      async function verifyActiveAccessToken(gen) {
+        if (!isCurrentGeneration(gen) || busyGeneration === gen || !activeAccessToken || !expectedUserId) {
           return;
         }
 
-        isBusy = true;
-        confirmActionPanel.style.display = 'none';
-        confirmBtn.disabled = true;
-        retryPanel.style.display = 'none';
-        retryBtn.disabled = true;
-        retryBtn.textContent = 'Verificando confirmación...';
-        showAlert('Verificando la confirmación de tu correo electrónico en STAGING...', 'info');
+        const rechecked = parsePlausibleSignupJwtForOrigin(activeAccessToken);
+        if (!rechecked || rechecked.sub !== expectedUserId) {
+          rejectTerminal(gen, INVALID_LINK_MESSAGE);
+          return;
+        }
 
         const tokenInFlight = activeAccessToken;
         const subInFlight = expectedUserId;
         const issuedByVerifySnapshot = sessionIssuedByVerify;
 
+        busyGeneration = gen;
+        confirmActionPanel.style.display = 'none';
+        confirmBtn.disabled = true;
+        retryPanel.style.display = 'none';
+        retryBtn.disabled = true;
+        retryBtn.textContent = 'Verificando confirmación...';
+        showAlert(gen, 'Verificando la confirmación de tu correo electrónico en STAGING...', 'info');
+
         try {
-          const result = await fetchAndVerifyUserWithToken(tokenInFlight, subInFlight);
+          const result = await fetchAndVerifyUserWithToken(gen, tokenInFlight, subInFlight);
+          if (!isCurrentGeneration(gen)) {
+            return;
+          }
           if (result.outcome === 'confirmed') {
-            await finalizeConfirmationSuccess(tokenInFlight);
+            await finalizeConfirmationSuccess(gen, tokenInFlight);
             return;
           }
           if (result.outcome === 'transient_error') {
             if (!activeAccessToken || !expectedUserId) {
-              rejectTerminal(INVALID_LINK_MESSAGE);
+              rejectTerminal(gen, INVALID_LINK_MESSAGE);
               return;
             }
             retryBtn.disabled = false;
             retryBtn.textContent = 'Reintentar verificación';
             retryPanel.style.display = 'block';
-            showAlert(result.message, 'error');
+            showAlert(gen, result.message, 'error');
             return;
           }
-          rejectTerminal(result.message);
+          rejectTerminal(gen, result.message);
           if (issuedByVerifySnapshot && tokenInFlight) {
             await revokeSessionBestEffort(tokenInFlight);
           }
         } finally {
-          isBusy = false;
+          if (busyGeneration === gen) {
+            busyGeneration = 0;
+          }
         }
       }
 
       retryBtn.addEventListener('click', function () {
-        verifyActiveAccessToken();
+        verifyActiveAccessToken(currentGeneration);
       });
 
       confirmBtn.addEventListener('click', async function () {
-        if (isBusy || !pendingTokenHash) return;
+        const gen = currentGeneration;
+        if (!isCurrentGeneration(gen) || busyGeneration === gen || !pendingTokenHash) {
+          return;
+        }
 
-        isBusy = true;
+        const hashInFlight = pendingTokenHash;
+        busyGeneration = gen;
         alertBox.style.display = 'none';
         confirmBtn.disabled = true;
         confirmBtn.textContent = 'Confirmando correo...';
 
         try {
-          const verifyOutcome = await redeemSignupTokenHash(pendingTokenHash);
+          const verifyOutcome = await redeemSignupTokenHash(gen, hashInFlight);
+          if (!isCurrentGeneration(gen)) {
+            return;
+          }
+
           if (verifyOutcome.networkError) {
             if (!pendingTokenHash) {
-              rejectTerminal(INVALID_LINK_MESSAGE);
+              rejectTerminal(gen, INVALID_LINK_MESSAGE);
               return;
             }
             confirmBtn.disabled = false;
             confirmBtn.textContent = 'Confirmar correo electrónico';
             showAlert(
+              gen,
               verifyOutcome.isTimeout
                 ? 'La solicitud ha superado el tiempo de espera. Comprueba tu conexión e inténtalo de nuevo.'
                 : 'Error de conexión al comunicarse con el servidor de autenticación de STAGING. Comprueba tu red e inténtalo de nuevo.',
@@ -490,11 +575,11 @@
           if (!verifyOutcome.ok) {
             const verifyMapped = mapVerifyTokenHashFailure(verifyOutcome.status, verifyOutcome.data);
             if (verifyMapped.terminal || !pendingTokenHash) {
-              rejectTerminal(verifyMapped.message);
+              rejectTerminal(gen, verifyMapped.message);
             } else {
               confirmBtn.disabled = false;
               confirmBtn.textContent = 'Confirmar correo electrónico';
-              showAlert(verifyMapped.message, 'error');
+              showAlert(gen, verifyMapped.message, 'error');
             }
             return;
           }
@@ -511,6 +596,7 @@
           const parsedJwt = parsePlausibleSignupJwtForOrigin(exchangedToken);
           if (!parsedJwt) {
             rejectTerminal(
+              gen,
               'La respuesta de verificación recibida no corresponde al entorno STAGING y ha sido rechazada.'
             );
             return;
@@ -518,39 +604,45 @@
 
           if (verifyData && verifyData.user != null) {
             if (!isConfirmedStagingUser(verifyData.user, parsedJwt.sub)) {
-              await revokeSessionBestEffort(parsedJwt.token);
               rejectTerminal(
+                gen,
                 'No se pudo confirmar la verificación del correo en STAGING. Solicita un nuevo enlace desde la aplicación.'
               );
+              await revokeSessionBestEffort(parsedJwt.token);
               return;
             }
-            await finalizeConfirmationSuccess(parsedJwt.token);
+            await finalizeConfirmationSuccess(gen, parsedJwt.token);
             return;
           }
 
           activeAccessToken = parsedJwt.token;
           expectedUserId = parsedJwt.sub;
           sessionIssuedByVerify = true;
-          const userCheck = await fetchAndVerifyUserWithToken(parsedJwt.token, parsedJwt.sub);
+          const userCheck = await fetchAndVerifyUserWithToken(gen, parsedJwt.token, parsedJwt.sub);
+          if (!isCurrentGeneration(gen)) {
+            return;
+          }
           if (userCheck.outcome === 'confirmed') {
-            await finalizeConfirmationSuccess(parsedJwt.token);
+            await finalizeConfirmationSuccess(gen, parsedJwt.token);
             return;
           }
           if (userCheck.outcome === 'transient_error') {
             if (!activeAccessToken || !expectedUserId) {
-              rejectTerminal(INVALID_LINK_MESSAGE);
+              rejectTerminal(gen, INVALID_LINK_MESSAGE);
               return;
             }
             retryBtn.disabled = false;
             retryBtn.textContent = 'Reintentar verificación';
             retryPanel.style.display = 'block';
-            showAlert(userCheck.message, 'error');
+            showAlert(gen, userCheck.message, 'error');
             return;
           }
+          rejectTerminal(gen, userCheck.message);
           await revokeSessionBestEffort(parsedJwt.token);
-          rejectTerminal(userCheck.message);
         } finally {
-          isBusy = false;
+          if (busyGeneration === gen) {
+            busyGeneration = 0;
+          }
         }
       });
 
@@ -560,10 +652,13 @@
           window.history &&
           typeof window.history.replaceState === 'function'
         ) {
+          isScrubbingLocation = true;
           try {
             window.history.replaceState(null, document.title, window.location.pathname);
           } catch (_err) {
             // Continuar de forma segura si el navegador restringe replaceState
+          } finally {
+            isScrubbingLocation = false;
           }
         }
       }
@@ -581,11 +676,9 @@
         // Limpieza síncrona inmediata de fragmentos y query params en barra de direcciones e historial.
         scrubLocationBar();
 
-        if (isBusy) {
-          return;
-        }
+        // Invalida de inmediato cualquier verificación previa, incluso si había una petición en curso.
+        const gen = beginNewLinkGeneration();
 
-        clearEphemeralCredentials();
         confirmBtn.disabled = true;
         confirmBtn.textContent = 'Confirmar correo electrónico';
         confirmActionPanel.style.display = 'none';
@@ -603,7 +696,7 @@
           isFramed = true;
         }
         if (isFramed) {
-          rejectTerminal('Por seguridad, esta página no puede utilizarse dentro de un marco embebido.');
+          rejectTerminal(gen, 'Por seguridad, esta página no puede utilizarse dentro de un marco embebido.');
           return;
         }
 
@@ -613,7 +706,7 @@
           hashParams = new URLSearchParams(rawHash);
           searchParams = new URLSearchParams(rawSearch);
         } catch (_err) {
-          rejectTerminal(INVALID_LINK_MESSAGE);
+          rejectTerminal(gen, INVALID_LINK_MESSAGE);
           return;
         }
 
@@ -626,7 +719,7 @@
         if (errorVals.length > 0 || errorCodeVals.length > 0 || errorDescVals.length > 0) {
           const singleCode = errorCodeVals.length === 1 ? errorCodeVals[0] : '';
           const singleErr = errorVals.length === 1 ? errorVals[0] : '';
-          rejectTerminal(mapInitialLinkError(singleCode, singleErr));
+          rejectTerminal(gen, mapInitialLinkError(singleCode, singleErr));
           return;
         }
 
@@ -657,7 +750,7 @@
           hashCodes.length > 0 ||
           queryTokenTypes.length > 0
         ) {
-          rejectTerminal(INVALID_LINK_MESSAGE);
+          rejectTerminal(gen, INVALID_LINK_MESSAGE);
           return;
         }
 
@@ -665,14 +758,14 @@
         const totalCredentials =
           hashAccessTokens.length + queryTokenHashes.length + hashTokenHashes.length;
         if (totalCredentials !== 1) {
-          rejectTerminal(INVALID_LINK_MESSAGE);
+          rejectTerminal(gen, INVALID_LINK_MESSAGE);
           return;
         }
 
         // 3. Exigir exactamente UN parámetro type='signup' en la misma ubicación que la credencial.
         const totalTypes = queryTypes.length + hashTypes.length;
         if (totalTypes !== 1) {
-          rejectTerminal(INVALID_LINK_MESSAGE);
+          rejectTerminal(gen, INVALID_LINK_MESSAGE);
           return;
         }
 
@@ -689,12 +782,17 @@
             !validTokenType ||
             !parsed
           ) {
-            rejectTerminal(INVALID_LINK_MESSAGE);
+            rejectTerminal(gen, INVALID_LINK_MESSAGE);
             return;
+          }
+          if (logoutTokenInFlight === parsed.token && activeLogoutController) {
+            try {
+              activeLogoutController.abort();
+            } catch (_err) {}
           }
           activeAccessToken = parsed.token;
           expectedUserId = parsed.sub;
-          verifyActiveAccessToken();
+          verifyActiveAccessToken(gen);
           return;
         }
 
@@ -707,7 +805,7 @@
             hashTokenTypes.length > 0 ||
             !TOKEN_HASH_RE.test(candidateHash)
           ) {
-            rejectTerminal(INVALID_LINK_MESSAGE);
+            rejectTerminal(gen, INVALID_LINK_MESSAGE);
             return;
           }
           // No canjear automáticamente durante la carga inicial para proteger frente a escáneres de enlaces.
@@ -726,7 +824,7 @@
             hashTokenTypes.length > 0 ||
             !TOKEN_HASH_RE.test(candidateQueryHash)
           ) {
-            rejectTerminal(INVALID_LINK_MESSAGE);
+            rejectTerminal(gen, INVALID_LINK_MESSAGE);
             return;
           }
           // No canjear automáticamente durante la carga inicial para proteger frente a escáneres de enlaces.
@@ -736,12 +834,12 @@
           return;
         }
 
-        rejectTerminal(INVALID_LINK_MESSAGE);
+        rejectTerminal(gen, INVALID_LINK_MESSAGE);
       }
 
       if (typeof window.addEventListener === 'function') {
         window.addEventListener('hashchange', function () {
-          if (!window.location.hash && !window.location.search) return;
+          if (isScrubbingLocation) return;
           processIncomingLocation();
         });
       }
