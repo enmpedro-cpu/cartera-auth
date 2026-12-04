@@ -1314,6 +1314,59 @@ await runTest('5b. [Codex /verify Session Revocation] Late /verify, abandoned GE
     assert.equal(userCalls, 1);
     assert.equal(logoutAttempt, 1);
   }
+
+  // --- Shared-token regression 5 (Codex Cycle 3): >1024 distinct dispatched logouts never evict first token's fingerprint ---
+  {
+    const TOTAL_TOKENS = 1030;
+    const tokens = [];
+    for (let i = 0; i < TOTAL_TOKENS; i += 1) {
+      tokens.push(makeValidStagingJwt({ sub: subA, jti: `tok_${i}` }));
+    }
+    let bulkUserCalls = 0;
+    let bulkLogoutCalls = 0;
+    const logoutCountsByAuth = new Map();
+
+    const hBulk = createVmHarness({
+      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${tokens[0]}&type=signup`,
+      fetchHandler: async (url, opts) => {
+        if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
+          bulkUserCalls += 1;
+          return jsonResponse(200, {
+            id: subA,
+            aud: 'authenticated',
+            role: 'authenticated',
+            email_confirmed_at: '2026-12-04T08:30:00Z',
+          });
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          bulkLogoutCalls += 1;
+          const auth = opts.headers.Authorization;
+          logoutCountsByAuth.set(auth, (logoutCountsByAuth.get(auth) || 0) + 1);
+          return jsonResponse(204, {});
+        }
+        throw new Error(`Unexpected call: ${url}`);
+      },
+    });
+    await flushMicrotasks(4);
+
+    for (let i = 1; i < TOTAL_TOKENS; i += 1) {
+      hBulk.changeFragment(`#access_token=${tokens[i]}&type=signup`);
+      await flushMicrotasks(4);
+    }
+    assert.equal(bulkUserCalls, TOTAL_TOKENS);
+    assert.equal(bulkLogoutCalls, TOTAL_TOKENS);
+    assert.equal(logoutCountsByAuth.get(`Bearer ${tokens[0]}`), 1);
+
+    // Re-presenting token #0 after >1024 logouts MUST still reject terminally without /user or duplicate /logout
+    hBulk.changeFragment(`#access_token=${tokens[0]}&type=signup`);
+    await flushMicrotasks(4);
+    assert.equal(hBulk.elements.confirmedPanel.style.display, 'none');
+    assert.match(hBulk.elements.alertBox.className, /alert-error/);
+    assert.match(hBulk.elements.alertBox.textContent, /expirado o ya fue utilizado/);
+    assert.equal(bulkUserCalls, TOTAL_TOKENS);
+    assert.equal(bulkLogoutCalls, TOTAL_TOKENS);
+    assert.equal(logoutCountsByAuth.get(`Bearer ${tokens[0]}`), 1);
+  }
 });
 
 // ============================================================================

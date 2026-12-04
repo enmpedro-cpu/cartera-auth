@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Z9Tqzt4j8fvr+B9GJJx1D66FIvTK/WfnfWx5vrFdzJM='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-+A8J4aZPwmKN7zv+NN/KIBPBfjZypCmpcZbjogae+qQ='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
   <title>Mi Cartera Financiera (ENTORNO STAGING) — Confirmación de Registro</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
@@ -109,10 +109,8 @@
       const confirmedPanel = document.getElementById('confirmedPanel');
 
       // Identificador monotónico del enlace vigente para invalidar operaciones asíncronas obsoletas.
-      const MAX_DISPATCHED_LOGOUT_FINGERPRINTS = 1024;
       let currentGeneration = 0;
       let busyGeneration = 0;
-      let pendingVerifyCount = 0;
       let activeRequestController = null;
       const inFlightLogoutControllers = new Map();
       const dispatchedLogoutFingerprints = new Set();
@@ -244,25 +242,8 @@
         );
       }
 
-      function trimDispatchedLogoutFingerprints() {
-        if (pendingVerifyCount > 0) {
-          return;
-        }
-        while (dispatchedLogoutFingerprints.size > MAX_DISPATCHED_LOGOUT_FINGERPRINTS) {
-          const oldest = dispatchedLogoutFingerprints.values().next().value;
-          if (oldest === undefined) {
-            break;
-          }
-          dispatchedLogoutFingerprints.delete(oldest);
-        }
-      }
-
       function recordDispatchedLogoutFingerprint(fingerprint) {
-        if (dispatchedLogoutFingerprints.has(fingerprint)) {
-          return;
-        }
         dispatchedLogoutFingerprints.add(fingerprint);
-        trimDispatchedLogoutFingerprints();
       }
 
       function isCurrentGeneration(gen) {
@@ -776,32 +757,23 @@
         confirmBtn.textContent = 'Confirmando correo...';
 
         try {
-          let verifyOutcome;
-          let verifyData;
-          let parsedJwt = null;
-          pendingVerifyCount += 1;
-          try {
-            verifyOutcome = await redeemSignupTokenHash(gen, hashInFlight);
-            verifyData = verifyOutcome.data;
-            const exchangedToken =
-              verifyOutcome.ok && verifyData && typeof verifyData.access_token === 'string'
-                ? verifyData.access_token.trim()
-                : '';
-            parsedJwt = exchangedToken ? parsePlausibleSignupJwtForOrigin(exchangedToken) : null;
+          const verifyOutcome = await redeemSignupTokenHash(gen, hashInFlight);
+          const verifyData = verifyOutcome.data;
+          const exchangedToken =
+            verifyOutcome.ok && verifyData && typeof verifyData.access_token === 'string'
+              ? verifyData.access_token.trim()
+              : '';
+          const parsedJwt = exchangedToken ? parsePlausibleSignupJwtForOrigin(exchangedToken) : null;
 
-            if (!isCurrentGeneration(gen)) {
-              if (parsedJwt) {
-                if (activeAccessToken === parsedJwt.token) {
-                  sessionIssuedByVerify = true;
-                } else {
-                  void revokeSessionBestEffort(parsedJwt.token);
-                }
+          if (!isCurrentGeneration(gen)) {
+            if (parsedJwt) {
+              if (activeAccessToken === parsedJwt.token) {
+                sessionIssuedByVerify = true;
+              } else {
+                void revokeSessionBestEffort(parsedJwt.token);
               }
-              return;
             }
-          } finally {
-            pendingVerifyCount -= 1;
-            trimDispatchedLogoutFingerprints();
+            return;
           }
 
           if (verifyOutcome.networkError) {
