@@ -76,7 +76,7 @@ class MockElement {
 
 async function flushMicrotasks(rounds = 10) {
   for (let i = 0; i < rounds; i += 1) {
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setTimeout(resolve, 0));
   }
 }
 
@@ -472,8 +472,13 @@ await runTest('2. [Codex Finding 1 - Negative] User with phone_confirmed_at + co
     const h = createVmHarness({
       url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwt}&type=signup`,
       fetchHandler: async (url) => {
-        assert.equal(url, `${STAGING_ORIGIN}/auth/v1/user`);
-        return jsonResponse(200, userPayload);
+        if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
+          return jsonResponse(200, userPayload);
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          return jsonResponse(204, {});
+        }
+        throw new Error(`Unexpected URL: ${url}`);
       },
     });
     await flushMicrotasks();
@@ -625,35 +630,33 @@ await runTest('3. [Codex Finding 1 - Positive] Valid email_confirmed_at with leg
   assert.equal(hLeap.elements.confirmedPanel.style.display, 'block');
   assert.match(hLeap.elements.alertBox.className, /alert-success/);
 
-  // Restricted WebView where history.replaceState throws still confirms initial link without self-invalidation
-  const hRestricted = createVmHarness({
-    url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwt}&type=signup`,
-    throwOnReplaceState: true,
-    fetchHandler: async (url) => {
-      if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
-        return jsonResponse(200, {
-          id: sub,
-          aud: 'authenticated',
-          role: 'authenticated',
-          email_confirmed_at: '2026-12-04T08:01:00Z',
-        });
-      }
-      if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
-        return jsonResponse(204, {});
-      }
-      throw new Error(`Unexpected URL: ${url}`);
-    },
-  });
-  await flushMicrotasks();
-  assert.equal(hRestricted.elements.confirmedPanel.style.display, 'block');
-  assert.match(hRestricted.elements.alertBox.className, /alert-success/);
+  // [Codex F-03] Restricted WebView where history.replaceState fails MUST fail closed with 0 network calls
+  for (const restrictedSuffix of [
+    `#access_token=${jwt}&refresh_token=rt_secret_123&type=signup`,
+    `?token_hash=restricted_hash_0123456789abcdef&type=signup`,
+  ]) {
+    const hRestricted = createVmHarness({
+      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html${restrictedSuffix}`,
+      throwOnReplaceState: true,
+    });
+    await flushMicrotasks();
+    assert.equal(hRestricted.fetchCalls.length, 0, 'Must make 0 network calls if URL scrub fails');
+    assert.equal(hRestricted.elements.confirmedPanel.style.display, 'none');
+    assert.equal(hRestricted.elements.confirmActionPanel.style.display, 'none');
+    assert.equal(hRestricted.elements.confirmBtn.disabled, true);
+    assert.match(hRestricted.elements.alertBox.className, /alert-error/);
+    assert.match(
+      hRestricted.elements.alertBox.textContent,
+      /no permitió limpiar las credenciales/
+    );
+  }
 });
 
 // ============================================================================
-// 3. SINGLE-LINK-PER-LOAD CONTRACT, F-01, F-02 & SESSION REVOCATION
+// 3. SINGLE-LINK-PER-LOAD CONTRACT, F-01, F-02, F-03 & SESSION REVOCATION
 // ============================================================================
 
-await runTest('4. [Single-Link Invalidation] Pending GET /auth/v1/user -> subsequent navigation cancels, scrubs URL, makes 0 new calls & late 200 OK NEVER shows success', async () => {
+await runTest('4. [Single-Link Invalidation & Implicit Revocation] Pending GET /auth/v1/user -> subsequent navigation cancels, scrubs URL, revokes implicit session ONCE & late 200 OK NEVER shows success', async () => {
   const sub = '33333333-4444-4555-8666-777777777777';
   const jwt1 = makeValidStagingJwt({ sub });
   const jwt2 = makeValidStagingJwt({ sub: '44444444-5555-4666-8777-888888888888' });
@@ -664,14 +667,19 @@ await runTest('4. [Single-Link Invalidation] Pending GET /auth/v1/user -> subseq
   ]) {
     const firstUserGate = createDeferred();
     let firstRequestSignal = null;
+    const revokedHeaders = [];
 
     const h = createVmHarness({
-      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwt1}&type=signup`,
+      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwt1}&refresh_token=rt_implicit_1&token_type=bearer&type=signup`,
       fetchHandler: async (url, opts) => {
         if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
           assert.equal(opts.headers.Authorization, `Bearer ${jwt1}`);
           firstRequestSignal = opts.signal;
           return firstUserGate.promise;
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          revokedHeaders.push(opts.headers.Authorization);
+          return jsonResponse(204, {});
         }
         throw new Error(`Unexpected network call after navigation invalidation: ${url}`);
       },
@@ -683,7 +691,7 @@ await runTest('4. [Single-Link Invalidation] Pending GET /auth/v1/user -> subseq
 
     // Subsequent fragment navigation while first GET /auth/v1/user is pending
     h.changeFragment(nextFrag);
-    await flushMicrotasks(3);
+    await flushMicrotasks(4);
 
     assert.equal(Boolean(firstRequestSignal && firstRequestSignal.aborted), true);
     assert.equal(h.locationObj.hash, '');
@@ -696,9 +704,14 @@ await runTest('4. [Single-Link Invalidation] Pending GET /auth/v1/user -> subseq
     assert.equal(h.elements.retryPanel.style.display, 'none');
     assert.match(h.elements.alertBox.className, /alert-error/);
     assert.match(h.elements.alertBox.textContent, /pestaña nueva/);
-    assert.equal(h.fetchCalls.length, 1, 'Must make 0 network calls for subsequent link');
+    assert.deepEqual(
+      revokedHeaders,
+      [`Bearer ${jwt1}`],
+      'Must revoke accepted implicit session once on navigation invalidation'
+    );
+    assert.equal(h.fetchCalls.length, 2, 'Only initial GET /user + 1 POST /logout for jwt1');
 
-    // Late 200 OK from initial GET /auth/v1/user MUST NEVER show success or revoke unowned token
+    // Late 200 OK from initial GET /auth/v1/user MUST NEVER show success or send a 2nd logout
     firstUserGate.resolve(
       jsonResponse(200, {
         id: sub,
@@ -715,7 +728,8 @@ await runTest('4. [Single-Link Invalidation] Pending GET /auth/v1/user -> subseq
       h.elements.alertBox.textContent.includes('Correo electrónico confirmado con éxito'),
       false
     );
-    assert.equal(h.fetchCalls.length, 1);
+    assert.deepEqual(revokedHeaders, [`Bearer ${jwt1}`]);
+    assert.equal(h.fetchCalls.length, 2);
   }
 });
 
@@ -769,15 +783,22 @@ await runTest('5. [Codex F-01 - Queued hashchange bursts & popstate] 2-event and
     }
   }
 
-  // B) Initial #access_token pending -> 4-event burst -> late 200 OK never shows success
+  // B) Initial #access_token pending -> 4-event burst -> revokes jwtA once & late 200 OK never shows success
   {
     const userGate = createDeferred();
+    const revokedBurstHeaders = [];
     const hPending = createVmHarness({
-      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwtA}&type=signup`,
+      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwtA}&refresh_token=rt_burst&type=signup`,
       fetchHandler: async (url, opts) => {
-        assert.equal(url, `${STAGING_ORIGIN}/auth/v1/user`);
-        assert.equal(opts.headers.Authorization, `Bearer ${jwtA}`);
-        return userGate.promise;
+        if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
+          assert.equal(opts.headers.Authorization, `Bearer ${jwtA}`);
+          return userGate.promise;
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          revokedBurstHeaders.push(opts.headers.Authorization);
+          return jsonResponse(204, {});
+        }
+        throw new Error(`Unexpected call: ${url}`);
       },
     });
     await flushMicrotasks(2);
@@ -790,6 +811,7 @@ await runTest('5. [Codex F-01 - Queued hashchange bursts & popstate] 2-event and
       `#access_token=${jwtB}&type=signup`,
     ]);
     await flushMicrotasks(4);
+    assert.deepEqual(revokedBurstHeaders, [`Bearer ${jwtA}`]);
 
     userGate.resolve(
       jsonResponse(200, {
@@ -804,7 +826,8 @@ await runTest('5. [Codex F-01 - Queued hashchange bursts & popstate] 2-event and
     assert.equal(hPending.locationObj.hash, '');
     assert.equal(hPending.elements.confirmedPanel.style.display, 'none');
     assert.match(hPending.elements.alertBox.className, /alert-error/);
-    assert.equal(hPending.fetchCalls.length, 1);
+    assert.deepEqual(revokedBurstHeaders, [`Bearer ${jwtA}`]);
+    assert.equal(hPending.fetchCalls.length, 2);
   }
 
   // C) Even AFTER initial confirmation succeeded, pasting a new link hides confirmedPanel and warns user
@@ -978,6 +1001,120 @@ await runTest('5b. [Codex F-02 - Microtask before hashchange macrotask] Promise 
     assert.equal(hUserRace.elements.confirmedPanel.style.display, 'none');
     assert.deepEqual(logoutHeaders, [`Bearer ${jwtIssuedByVerify}`]);
   }
+
+  // 3. [Codex Cycle 1 F-01 Exact Reproducer]: Mutate fragment AND restore clean URL BEFORE dispatching hashchange
+  //    while GET /auth/v1/user (and POST /auth/v1/verify) is pending -> confirmedPanel NEVER appears!
+  {
+    const revertedUserGate = createDeferred();
+    const revertedLogoutHeaders = [];
+
+    const hReverted = createVmHarness({
+      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwtIssuedByVerify}&refresh_token=rt_reverted&type=signup`,
+      fetchHandler: async (url, opts) => {
+        if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
+          return revertedUserGate.promise;
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          revertedLogoutHeaders.push(opts.headers.Authorization);
+          return jsonResponse(204, {});
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    await flushMicrotasks(2);
+    assert.equal(
+      hReverted.locationObj.href,
+      'https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html'
+    );
+
+    // Change fragment AND restore clean URL BEFORE firing queued hashchange events
+    const dispatch1 = hReverted.mutateFragmentWithoutDispatch('#other_fragment');
+    const dispatch2 = hReverted.mutateFragmentWithoutDispatch('', { stripEmptyHash: true });
+    assert.equal(
+      hReverted.locationObj.href,
+      'https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html'
+    );
+    assert.equal(hReverted.locationObj.hash, '');
+
+    // Resolve GET /auth/v1/user 200 OK BEFORE hashchange events are delivered
+    revertedUserGate.resolve(
+      jsonResponse(200, {
+        id: subVerify,
+        aud: 'authenticated',
+        role: 'authenticated',
+        email_confirmed_at: '2026-12-04T09:17:00Z',
+      })
+    );
+    assert.equal(hReverted.elements.confirmedPanel.style.display, 'none');
+    await Promise.resolve();
+    assert.equal(hReverted.elements.confirmedPanel.style.display, 'none');
+    await flushMicrotasks(6);
+
+    // Must ALREADY be invalidated with 0 false success and 1 session logout BEFORE hashchange fires
+    assert.equal(hReverted.elements.confirmedPanel.style.display, 'none');
+    assert.match(hReverted.elements.alertBox.className, /alert-error/);
+    assert.equal(
+      hReverted.elements.alertBox.textContent.includes('Correo electrónico confirmado con éxito'),
+      false
+    );
+    assert.deepEqual(revertedLogoutHeaders, [`Bearer ${jwtIssuedByVerify}`]);
+
+    dispatch1();
+    dispatch2();
+    await flushMicrotasks(4);
+    assert.equal(hReverted.elements.confirmedPanel.style.display, 'none');
+    assert.match(hReverted.elements.alertBox.className, /alert-error/);
+    assert.deepEqual(revertedLogoutHeaders, [`Bearer ${jwtIssuedByVerify}`]);
+  }
+
+  // 4. Same reverted-URL race while POST /auth/v1/verify is pending
+  {
+    const revertedVerifyGate = createDeferred();
+    const revertedVerifyLogouts = [];
+
+    const hRevertedVerify = createVmHarness({
+      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html?token_hash=${hashA}&type=signup`,
+      fetchHandler: async (url, opts) => {
+        if (url === `${STAGING_ORIGIN}/auth/v1/verify`) {
+          return revertedVerifyGate.promise;
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          revertedVerifyLogouts.push(opts.headers.Authorization);
+          return jsonResponse(204, {});
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    await flushMicrotasks(2);
+    const pClick = hRevertedVerify.elements.confirmBtn.click();
+    await flushMicrotasks(2);
+
+    const d1 = hRevertedVerify.mutateFragmentWithoutDispatch('#temp_nav');
+    const d2 = hRevertedVerify.mutateFragmentWithoutDispatch('', { stripEmptyHash: true });
+    revertedVerifyGate.resolve(
+      jsonResponse(200, {
+        access_token: jwtIssuedByVerify,
+        token_type: 'bearer',
+        user: {
+          id: subVerify,
+          aud: 'authenticated',
+          role: 'authenticated',
+          email_confirmed_at: '2026-12-04T09:18:00Z',
+        },
+      })
+    );
+    await pClick;
+    await flushMicrotasks(6);
+    assert.equal(hRevertedVerify.elements.confirmedPanel.style.display, 'none');
+    assert.match(hRevertedVerify.elements.alertBox.className, /alert-error/);
+    assert.deepEqual(revertedVerifyLogouts, [`Bearer ${jwtIssuedByVerify}`]);
+
+    d1();
+    d2();
+    await flushMicrotasks(4);
+    assert.equal(hRevertedVerify.elements.confirmedPanel.style.display, 'none');
+    assert.deepEqual(revertedVerifyLogouts, [`Bearer ${jwtIssuedByVerify}`]);
+  }
 });
 
 await runTest('5c. [Session Revocation & >1024 Fingerprints] Best-effort revocation without duplicates on navigation, pagehide, late responses & >1024 tokens', async () => {
@@ -1140,6 +1277,50 @@ await runTest('5c. [Session Revocation & >1024 Fingerprints] Best-effort revocat
     hHide.changeFragment('#error=access_denied');
     await flushMicrotasks();
     assert.deepEqual(revokedOnHide, [`Bearer ${jwtA}`]);
+  }
+
+  // 4b. [Codex Cycle 1 F-02]: Accepted implicit session (#access_token + refresh_token) with GET /user pending
+  //     is revoked ONCE on pagehide AND on hashchange
+  for (const abandonMode of ['pagehide', 'hashchange']) {
+    const implicitUserGate = createDeferred();
+    const implicitRevoked = [];
+    const jwtImplicit = makeValidStagingJwt({ sub: subA, jti: `implicit_${abandonMode}` });
+
+    const hImplicitAbandon = createVmHarness({
+      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#access_token=${jwtImplicit}&refresh_token=rt_implicit_abandon&token_type=bearer&type=signup`,
+      fetchHandler: async (url, opts) => {
+        if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
+          return implicitUserGate.promise;
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          implicitRevoked.push(opts.headers.Authorization);
+          return jsonResponse(204, {});
+        }
+        throw new Error(`Unexpected call: ${url}`);
+      },
+    });
+    await flushMicrotasks(2);
+    assert.equal(implicitRevoked.length, 0);
+
+    if (abandonMode === 'pagehide') {
+      hImplicitAbandon.triggerPageHide();
+    } else {
+      hImplicitAbandon.changeFragment('#error=access_denied');
+    }
+    await flushMicrotasks(4);
+    assert.deepEqual(implicitRevoked, [`Bearer ${jwtImplicit}`]);
+
+    implicitUserGate.resolve(
+      jsonResponse(200, {
+        id: subA,
+        aud: 'authenticated',
+        role: 'authenticated',
+        email_confirmed_at: '2026-12-04T09:19:00Z',
+      })
+    );
+    await flushMicrotasks(4);
+    assert.equal(hImplicitAbandon.elements.confirmedPanel.style.display, 'none');
+    assert.deepEqual(implicitRevoked, [`Bearer ${jwtImplicit}`]);
   }
 
   // 5. > 1024 dispatched logout fingerprints retained for the entire document lifetime without FIFO eviction
