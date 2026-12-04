@@ -1234,21 +1234,23 @@ await runTest('5b. [Codex /verify Session Revocation] Late /verify, abandoned GE
     assert.match(hCompleted.elements.alertBox.className, /alert-success/);
   }
 
-  // --- Shared-token regression 4: In-flight logout rescued by new link while /verify is pending still revokes once after rescue ---
+  // --- Shared-token regression 4 (Codex Cycle 2): Reusing token while first POST /logout is in flight (and completes 204) rejects uncertain session and sends ONLY 1 POST /logout ---
   {
-    const verifyGateRescue = createDeferred();
+    const verifyGateInFlight = createDeferred();
     const logoutGate1 = createDeferred();
+    let userCalls = 0;
     let logoutAttempt = 0;
     let firstLogoutSignal = null;
     let completedLogouts = 0;
 
-    const hRescue = createVmHarness({
+    const hInFlight = createVmHarness({
       url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html#token_hash=${hashA}&type=signup`,
       fetchHandler: async (url, opts) => {
         if (url === `${STAGING_ORIGIN}/auth/v1/verify`) {
-          return verifyGateRescue.promise;
+          return verifyGateInFlight.promise;
         }
         if (url === `${STAGING_ORIGIN}/auth/v1/user`) {
+          userCalls += 1;
           return jsonResponse(200, {
             id: subA,
             aud: 'authenticated',
@@ -1260,7 +1262,9 @@ await runTest('5b. [Codex /verify Session Revocation] Late /verify, abandoned GE
           logoutAttempt += 1;
           if (logoutAttempt === 1) {
             firstLogoutSignal = opts.signal;
-            return logoutGate1.promise;
+            const resp = await logoutGate1.promise;
+            completedLogouts += 1;
+            return resp;
           }
           completedLogouts += 1;
           return jsonResponse(204, {});
@@ -1269,28 +1273,46 @@ await runTest('5b. [Codex /verify Session Revocation] Late /verify, abandoned GE
       },
     });
     await flushMicrotasks(2);
-    const pVerifyRescue = hRescue.elements.confirmBtn.click();
+    const pVerifyInFlight = hInFlight.elements.confirmBtn.click();
     await flushMicrotasks(2);
 
-    // Link B confirms and starts POST /logout #1 (held in flight)
-    hRescue.changeFragment(`#access_token=${jwtA}&type=signup`);
+    // Link B confirms and dispatches POST /logout #1 (held in flight)
+    hInFlight.changeFragment(`#access_token=${jwtA}&type=signup`);
     await flushMicrotasks(6);
+    assert.equal(userCalls, 1);
     assert.equal(logoutAttempt, 1);
 
-    // Link C reuses jwtA while POST /logout #1 is still in flight -> aborts & rescues #1, then confirms and completes POST /logout #2
-    hRescue.changeFragment(`#access_token=${jwtA}&type=signup`);
-    assert.equal(Boolean(firstLogoutSignal && firstLogoutSignal.aborted), true);
-    logoutGate1.reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
-    await flushMicrotasks(8);
-    assert.equal(logoutAttempt, 2);
+    // Link C reuses jwtA while POST /logout #1 is already dispatched and in flight:
+    // client must NOT abort/erase first logout, must reject reused session as expired/used, and send 0 extra calls
+    hInFlight.changeFragment(`#access_token=${jwtA}&type=signup`);
+    await flushMicrotasks(4);
+    assert.equal(Boolean(firstLogoutSignal && firstLogoutSignal.aborted), false);
+    assert.equal(hInFlight.locationObj.hash, '');
+    assert.equal(hInFlight.elements.confirmedPanel.style.display, 'none');
+    assert.match(hInFlight.elements.alertBox.className, /alert-error/);
+    assert.match(hInFlight.elements.alertBox.textContent, /expirado o ya fue utilizado/);
+    assert.equal(userCalls, 1);
+    assert.equal(logoutAttempt, 1);
+
+    // First POST /logout completes 204 on server
+    logoutGate1.resolve(jsonResponse(204, {}));
+    await flushMicrotasks(6);
+    assert.equal(logoutAttempt, 1);
     assert.equal(completedLogouts, 1);
 
-    // Late /verify of A with jwtA must NOT trigger a 3rd logout attempt
-    verifyGateRescue.resolve(jsonResponse(200, { access_token: jwtA, token_type: 'bearer' }));
-    await pVerifyRescue;
+    // Late /verify of A delivering same jwtA AND another reuse after completion still keep total POST /logout === 1
+    verifyGateInFlight.resolve(jsonResponse(200, { access_token: jwtA, token_type: 'bearer' }));
+    await pVerifyInFlight;
     await flushMicrotasks(6);
-    assert.equal(logoutAttempt, 2);
+    assert.equal(logoutAttempt, 1);
     assert.equal(completedLogouts, 1);
+
+    hInFlight.changeFragment(`#access_token=${jwtA}&type=signup`);
+    await flushMicrotasks(4);
+    assert.equal(hInFlight.elements.confirmedPanel.style.display, 'none');
+    assert.match(hInFlight.elements.alertBox.className, /alert-error/);
+    assert.equal(userCalls, 1);
+    assert.equal(logoutAttempt, 1);
   }
 });
 

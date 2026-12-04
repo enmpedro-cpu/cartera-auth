@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-2mov4ESBJoOKSmPHKPDX/40XDZkf5tnOpib4Sdaf6qw='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Z9Tqzt4j8fvr+B9GJJx1D66FIvTK/WfnfWx5vrFdzJM='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
   <title>Mi Cartera Financiera (ENTORNO STAGING) — Confirmación de Registro</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
@@ -109,12 +109,13 @@
       const confirmedPanel = document.getElementById('confirmedPanel');
 
       // Identificador monotónico del enlace vigente para invalidar operaciones asíncronas obsoletas.
+      const MAX_DISPATCHED_LOGOUT_FINGERPRINTS = 1024;
       let currentGeneration = 0;
       let busyGeneration = 0;
       let pendingVerifyCount = 0;
       let activeRequestController = null;
       const inFlightLogoutControllers = new Map();
-      const revokedTokenFingerprints = new Set();
+      const dispatchedLogoutFingerprints = new Set();
       let activeAccessToken = null;
       let expectedUserId = null;
       let pendingTokenHash = null;
@@ -236,10 +237,32 @@
           .join('');
       }
 
-      function clearRevokedFingerprintsIfIdle() {
-        if (pendingVerifyCount === 0 && inFlightLogoutControllers.size === 0) {
-          revokedTokenFingerprints.clear();
+      function hasDispatchedLogout(fingerprint) {
+        return (
+          dispatchedLogoutFingerprints.has(fingerprint) ||
+          inFlightLogoutControllers.has(fingerprint)
+        );
+      }
+
+      function trimDispatchedLogoutFingerprints() {
+        if (pendingVerifyCount > 0) {
+          return;
         }
+        while (dispatchedLogoutFingerprints.size > MAX_DISPATCHED_LOGOUT_FINGERPRINTS) {
+          const oldest = dispatchedLogoutFingerprints.values().next().value;
+          if (oldest === undefined) {
+            break;
+          }
+          dispatchedLogoutFingerprints.delete(oldest);
+        }
+      }
+
+      function recordDispatchedLogoutFingerprint(fingerprint) {
+        if (dispatchedLogoutFingerprints.has(fingerprint)) {
+          return;
+        }
+        dispatchedLogoutFingerprints.add(fingerprint);
+        trimDispatchedLogoutFingerprints();
       }
 
       function isCurrentGeneration(gen) {
@@ -523,19 +546,15 @@
       // Límite técnico: si una petición /verify abortada llegó a crear sesión en servidor pero nunca
       // entregó su access_token al navegador, el cliente no puede revocar una credencial que desconoce.
       async function revokeSessionBestEffort(tokenToRevoke) {
-        if (!tokenToRevoke || tokenToRevoke === activeAccessToken) {
+        const normalizedToken = typeof tokenToRevoke === 'string' ? tokenToRevoke.trim() : '';
+        if (!normalizedToken || normalizedToken === activeAccessToken) {
           return;
         }
-        const tokenFingerprint = sha256Hex(tokenToRevoke);
-        if (
-          inFlightLogoutControllers.has(tokenFingerprint) ||
-          revokedTokenFingerprints.has(tokenFingerprint)
-        ) {
+        const tokenFingerprint = sha256Hex(normalizedToken);
+        if (hasDispatchedLogout(tokenFingerprint)) {
           return;
         }
-        if (pendingVerifyCount > 0) {
-          revokedTokenFingerprints.add(tokenFingerprint);
-        }
+        recordDispatchedLogoutFingerprint(tokenFingerprint);
         const logoutController = typeof AbortController === 'function' ? new AbortController() : null;
         const logoutEntry = { controller: logoutController };
         inFlightLogoutControllers.set(tokenFingerprint, logoutEntry);
@@ -549,7 +568,7 @@
           keepalive: true,
           headers: {
             'apikey': SUPABASE_PUBLISHABLE_KEY,
-            'Authorization': 'Bearer ' + tokenToRevoke
+            'Authorization': 'Bearer ' + normalizedToken
           },
           signal: logoutController ? logoutController.signal : undefined
         })
@@ -560,11 +579,6 @@
             }
             if (inFlightLogoutControllers.get(tokenFingerprint) === logoutEntry) {
               inFlightLogoutControllers.delete(tokenFingerprint);
-              if (pendingVerifyCount > 0) {
-                revokedTokenFingerprints.add(tokenFingerprint);
-              } else {
-                clearRevokedFingerprintsIfIdle();
-              }
             }
           });
       }
@@ -787,7 +801,7 @@
             }
           } finally {
             pendingVerifyCount -= 1;
-            clearRevokedFingerprintsIfIdle();
+            trimDispatchedLogoutFingerprints();
           }
 
           if (verifyOutcome.networkError) {
@@ -828,6 +842,11 @@
               gen,
               'La respuesta de verificación recibida no corresponde al entorno STAGING y ha sido rechazada.'
             );
+            return;
+          }
+
+          if (hasDispatchedLogout(sha256Hex(parsedJwt.token))) {
+            rejectTerminal(gen, mapInitialLinkError('otp_expired', 'access_denied'));
             return;
           }
 
@@ -1002,24 +1021,14 @@
             rejectTerminal(gen, INVALID_LINK_MESSAGE);
             return false;
           }
-          const parsedFingerprint = sha256Hex(parsed.token);
-          const pendingLogoutEntry = inFlightLogoutControllers.get(parsedFingerprint);
-          let rescuedFromInFlightLogout = false;
-          if (pendingLogoutEntry) {
-            inFlightLogoutControllers.delete(parsedFingerprint);
-            revokedTokenFingerprints.delete(parsedFingerprint);
-            rescuedFromInFlightLogout = true;
-            if (pendingLogoutEntry.controller) {
-              try {
-                pendingLogoutEntry.controller.abort();
-              } catch (_err) {}
-            }
+          const tokenFingerprint = sha256Hex(parsed.token);
+          if (hasDispatchedLogout(tokenFingerprint)) {
+            rejectTerminal(gen, mapInitialLinkError('otp_expired', 'access_denied'));
+            return false;
           }
           activeAccessToken = parsed.token;
           expectedUserId = parsed.sub;
-          const reused =
-            rescuedFromInFlightLogout ||
-            Boolean(abandonedVerifyToken && abandonedVerifyToken === parsed.token);
+          const reused = Boolean(abandonedVerifyToken && abandonedVerifyToken === parsed.token);
           if (reused) {
             sessionIssuedByVerify = true;
           }
