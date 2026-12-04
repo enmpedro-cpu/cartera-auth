@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-lGNHLFMFWomY4V7W3FrJxt/fUyOtc4g5WcY6iAF2Gt4='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-C9OXmH18mYnzDNmX+z3VYxDMxXv6fTbnq5FMKcBWezM='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
   <title>Mi Cartera Financiera (ENTORNO STAGING) — Confirmación de Registro</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
@@ -23,7 +23,7 @@
     .steps-list { list-style: none; display: flex; flex-direction: column; gap: 10px; }
     .steps-list li { font-size: 13px; color: #cbd5e1; line-height: 1.5; }
     .app-pill { font-weight: 700; color: #fbbf24; }
-    .btn { width: 100%; padding: 12px; background: #0284c7; border: none; border-radius: 8px; color: #ffffff; font-size: 15px; font-weight: 600; cursor: pointer; transition: background 0.2s; }
+    .btn { width: 100%; min-height: 44px; padding: 12px; background: #0284c7; border: none; border-radius: 8px; color: #ffffff; font-size: 15px; font-weight: 600; cursor: pointer; transition: background 0.2s; }
     .btn:hover { background: #0369a1; }
     .btn:disabled { background: #475569; cursor: not-allowed; }
     .alert { padding: 12px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 18px; display: none; line-height: 1.5; white-space: pre-line; word-break: break-word; }
@@ -100,6 +100,8 @@
 
       const INVALID_LINK_MESSAGE =
         'Enlace de confirmación no válido o expirado. Si ya confirmaste tu correo, abre App Financiera (STG) e inicia sesión; en caso contrario, solicita de nuevo el registro desde la aplicación.';
+      const SUBSEQUENT_NAVIGATION_MESSAGE =
+        'El enlace de esta pestaña cambió y, por seguridad, la verificación anterior se ha cancelado. Si necesitas confirmar un nuevo enlace, ábrelo en una pestaña nueva; si ya confirmaste tu correo, abre App Financiera (STG) e inicia sesión.';
 
       const alertBox = document.getElementById('alertBox');
       const confirmActionPanel = document.getElementById('confirmActionPanel');
@@ -108,7 +110,7 @@
       const retryBtn = document.getElementById('retryBtn');
       const confirmedPanel = document.getElementById('confirmedPanel');
 
-      // Identificador monotónico del enlace vigente para invalidar operaciones asíncronas obsoletas.
+      // Procesamiento exclusivo de un único enlace por carga del documento.
       let currentGeneration = 0;
       let busyGeneration = 0;
       let activeRequestController = null;
@@ -119,7 +121,9 @@
       let pendingTokenHash = null;
       let sessionIssuedByVerify = false;
       let isScrubbingLocation = false;
-      let scrubbedCurrentLocation = false;
+      let expectedCurrentHref = '';
+      let replaceStateAvailable = false;
+      let navigationInvalidated = false;
 
       // Huella SHA-256 síncrona para deduplicar revocaciones sin retener el JWT en claro.
       function sha256Hex(input) {
@@ -247,8 +251,41 @@
         dispatchedLogoutFingerprints.add(fingerprint);
       }
 
-      function isCurrentGeneration(gen) {
-        return gen === currentGeneration;
+      function scrubLocationBar() {
+        const currentHref = typeof window.location.href === 'string' ? window.location.href : '';
+        if (
+          (window.location.hash ||
+            window.location.search ||
+            currentHref.indexOf('#') !== -1 ||
+            currentHref.indexOf('?') !== -1) &&
+          window.history &&
+          typeof window.history.replaceState === 'function'
+        ) {
+          isScrubbingLocation = true;
+          try {
+            window.history.replaceState(null, document.title, window.location.pathname);
+            replaceStateAvailable = true;
+          } catch (_err) {
+            // Continuar de forma segura si el navegador restringe replaceState
+          } finally {
+            isScrubbingLocation = false;
+          }
+        }
+        expectedCurrentHref = typeof window.location.href === 'string' ? window.location.href : '';
+      }
+
+      function hasUnexpectedLocationMutation() {
+        if (isScrubbingLocation) {
+          return false;
+        }
+        const currentHref = typeof window.location.href === 'string' ? window.location.href : '';
+        if (currentHref !== expectedCurrentHref) {
+          return true;
+        }
+        if (replaceStateAvailable && (window.location.hash || window.location.search)) {
+          return true;
+        }
+        return false;
       }
 
       function abortActiveRequest() {
@@ -260,25 +297,6 @@
           } catch (_err) {
             // Ignorar si el controlador ya finalizó
           }
-        }
-      }
-
-      function createTrackedController(gen) {
-        if (typeof AbortController !== 'function') return null;
-        const controller = new AbortController();
-        if (isCurrentGeneration(gen)) {
-          activeRequestController = controller;
-        } else {
-          try {
-            controller.abort();
-          } catch (_err) {}
-        }
-        return controller;
-      }
-
-      function releaseTrackedController(controller) {
-        if (controller && activeRequestController === controller) {
-          activeRequestController = null;
         }
       }
 
@@ -306,18 +324,17 @@
         return currentGeneration;
       }
 
-      if (typeof window.addEventListener === 'function') {
-        window.addEventListener('pagehide', function () {
-          const abandonedVerifyToken = consumeOwnedVerifyToken();
-          beginNewLinkGeneration();
-          if (abandonedVerifyToken) {
-            void revokeSessionBestEffort(abandonedVerifyToken);
-          }
-        });
+      function resetInteractivePanels() {
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = 'Confirmar correo electrónico';
+        confirmActionPanel.style.display = 'none';
+        retryBtn.disabled = true;
+        retryBtn.textContent = 'Reintentar verificación';
+        retryPanel.style.display = 'none';
+        confirmedPanel.style.display = 'none';
       }
 
-      function showAlert(gen, msg, kind) {
-        if (!isCurrentGeneration(gen)) return;
+      function renderAlertElement(msg, kind) {
         const variant =
           kind === 'success'
             ? 'alert-success'
@@ -330,17 +347,71 @@
         alertBox.style.display = 'block';
       }
 
+      function invalidateForSubsequentNavigation() {
+        scrubLocationBar();
+        if (navigationInvalidated) {
+          return;
+        }
+        navigationInvalidated = true;
+        const abandonedVerifyToken = consumeOwnedVerifyToken();
+        beginNewLinkGeneration();
+        resetInteractivePanels();
+        renderAlertElement(SUBSEQUENT_NAVIGATION_MESSAGE, 'error');
+        if (abandonedVerifyToken) {
+          void revokeSessionBestEffort(abandonedVerifyToken);
+        }
+      }
+
+      function reconcilePendingLocationChange() {
+        if (hasUnexpectedLocationMutation()) {
+          invalidateForSubsequentNavigation();
+        }
+      }
+
+      function isCurrentGeneration(gen) {
+        reconcilePendingLocationChange();
+        return !navigationInvalidated && gen === currentGeneration;
+      }
+
+      function createTrackedController(gen) {
+        if (typeof AbortController !== 'function') return null;
+        const controller = new AbortController();
+        if (isCurrentGeneration(gen)) {
+          activeRequestController = controller;
+        } else {
+          try {
+            controller.abort();
+          } catch (_err) {}
+        }
+        return controller;
+      }
+
+      function releaseTrackedController(controller) {
+        if (controller && activeRequestController === controller) {
+          activeRequestController = null;
+        }
+      }
+
+      if (typeof window.addEventListener === 'function') {
+        window.addEventListener('pagehide', function () {
+          const abandonedVerifyToken = consumeOwnedVerifyToken();
+          beginNewLinkGeneration();
+          if (abandonedVerifyToken) {
+            void revokeSessionBestEffort(abandonedVerifyToken);
+          }
+        });
+      }
+
+      function showAlert(gen, msg, kind) {
+        if (!isCurrentGeneration(gen)) return;
+        renderAlertElement(msg, kind);
+      }
+
       function rejectTerminal(gen, msg) {
         if (!isCurrentGeneration(gen)) return;
         clearCredentialsInMemory();
-        confirmBtn.disabled = true;
-        confirmBtn.textContent = 'Confirmar correo electrónico';
-        confirmActionPanel.style.display = 'none';
-        retryBtn.disabled = true;
-        retryBtn.textContent = 'Reintentar verificación';
-        retryPanel.style.display = 'none';
-        confirmedPanel.style.display = 'none';
-        showAlert(gen, msg || INVALID_LINK_MESSAGE, 'error');
+        resetInteractivePanels();
+        renderAlertElement(msg || INVALID_LINK_MESSAGE, 'error');
       }
 
       function decodeBase64UrlJson(segment) {
@@ -768,11 +839,7 @@
 
           if (!isCurrentGeneration(gen)) {
             if (parsedJwt) {
-              if (activeAccessToken === parsedJwt.token) {
-                sessionIssuedByVerify = true;
-              } else {
-                void revokeSessionBestEffort(parsedJwt.token);
-              }
+              void revokeSessionBestEffort(parsedJwt.token);
             }
             return;
           }
@@ -870,36 +937,8 @@
         }
       });
 
-      function scrubLocationBar() {
-        const currentHref = typeof window.location.href === 'string' ? window.location.href : '';
-        if (
-          (window.location.hash ||
-            window.location.search ||
-            currentHref.indexOf('#') !== -1 ||
-            currentHref.indexOf('?') !== -1) &&
-          window.history &&
-          typeof window.history.replaceState === 'function'
-        ) {
-          isScrubbingLocation = true;
-          try {
-            window.history.replaceState(null, document.title, window.location.pathname);
-            scrubbedCurrentLocation = true;
-          } catch (_err) {
-            // Continuar de forma segura si el navegador restringe replaceState
-          } finally {
-            isScrubbingLocation = false;
-          }
-        }
-      }
-
-      function evaluateIncomingLocation(gen, rawHash, rawSearch, abandonedVerifyToken) {
-        confirmBtn.disabled = true;
-        confirmBtn.textContent = 'Confirmar correo electrónico';
-        confirmActionPanel.style.display = 'none';
-        retryBtn.disabled = true;
-        retryBtn.textContent = 'Reintentar verificación';
-        retryPanel.style.display = 'none';
-        confirmedPanel.style.display = 'none';
+      function evaluateInitialLocation(gen, rawHash, rawSearch) {
+        resetInteractivePanels();
         alertBox.style.display = 'none';
 
         // Protección anti-clickjacking en hosting estático.
@@ -911,7 +950,7 @@
         }
         if (isFramed) {
           rejectTerminal(gen, 'Por seguridad, esta página no puede utilizarse dentro de un marco embebido.');
-          return false;
+          return;
         }
 
         let hashParams;
@@ -921,7 +960,7 @@
           searchParams = new URLSearchParams(rawSearch);
         } catch (_err) {
           rejectTerminal(gen, INVALID_LINK_MESSAGE);
-          return false;
+          return;
         }
 
         const errorVals = hashParams.getAll('error').concat(searchParams.getAll('error'));
@@ -934,7 +973,7 @@
           const singleCode = errorCodeVals.length === 1 ? errorCodeVals[0] : '';
           const singleErr = errorVals.length === 1 ? errorVals[0] : '';
           rejectTerminal(gen, mapInitialLinkError(singleCode, singleErr));
-          return false;
+          return;
         }
 
         // Validación estricta mediante getAll() (política fail-closed).
@@ -965,7 +1004,7 @@
           queryTokenTypes.length > 0
         ) {
           rejectTerminal(gen, INVALID_LINK_MESSAGE);
-          return false;
+          return;
         }
 
         // 2. Exigir exactamente UNA credencial en total.
@@ -973,14 +1012,14 @@
           hashAccessTokens.length + queryTokenHashes.length + hashTokenHashes.length;
         if (totalCredentials !== 1) {
           rejectTerminal(gen, INVALID_LINK_MESSAGE);
-          return false;
+          return;
         }
 
         // 3. Exigir exactamente UN parámetro type='signup' en la misma ubicación que la credencial.
         const totalTypes = queryTypes.length + hashTypes.length;
         if (totalTypes !== 1) {
           rejectTerminal(gen, INVALID_LINK_MESSAGE);
-          return false;
+          return;
         }
 
         if (hashAccessTokens.length === 1) {
@@ -997,21 +1036,17 @@
             !parsed
           ) {
             rejectTerminal(gen, INVALID_LINK_MESSAGE);
-            return false;
+            return;
           }
           const tokenFingerprint = sha256Hex(parsed.token);
           if (hasDispatchedLogout(tokenFingerprint)) {
             rejectTerminal(gen, mapInitialLinkError('otp_expired', 'access_denied'));
-            return false;
+            return;
           }
           activeAccessToken = parsed.token;
           expectedUserId = parsed.sub;
-          const reused = Boolean(abandonedVerifyToken && abandonedVerifyToken === parsed.token);
-          if (reused) {
-            sessionIssuedByVerify = true;
-          }
           verifyActiveAccessToken(gen);
-          return reused;
+          return;
         }
 
         if (hashTokenHashes.length === 1) {
@@ -1024,13 +1059,13 @@
             !TOKEN_HASH_RE.test(candidateHash)
           ) {
             rejectTerminal(gen, INVALID_LINK_MESSAGE);
-            return false;
+            return;
           }
           // No canjear automáticamente durante la carga inicial para proteger frente a escáneres de enlaces.
           pendingTokenHash = candidateHash;
           confirmBtn.disabled = false;
           confirmActionPanel.style.display = 'block';
-          return false;
+          return;
         }
 
         if (queryTokenHashes.length === 1) {
@@ -1043,20 +1078,19 @@
             !TOKEN_HASH_RE.test(candidateQueryHash)
           ) {
             rejectTerminal(gen, INVALID_LINK_MESSAGE);
-            return false;
+            return;
           }
           // No canjear automáticamente durante la carga inicial para proteger frente a escáneres de enlaces.
           pendingTokenHash = candidateQueryHash;
           confirmBtn.disabled = false;
           confirmActionPanel.style.display = 'block';
-          return false;
+          return;
         }
 
         rejectTerminal(gen, INVALID_LINK_MESSAGE);
-        return false;
       }
 
-      function processIncomingLocation() {
+      function processInitialLocation() {
         const rawHash =
           typeof window.location.hash === 'string' && window.location.hash.startsWith('#')
             ? window.location.hash.slice(1)
@@ -1066,54 +1100,23 @@
             ? window.location.search.slice(1)
             : '';
 
-        // Limpieza síncrona inmediata de fragmentos y query params en barra de direcciones e historial.
-        scrubbedCurrentLocation = false;
+        // Limpieza síncrona inmediata de fragmentos y query params antes de evaluar el enlace inicial.
         scrubLocationBar();
 
-        // Conservar temporalmente en pila cualquier sesión emitida por /verify en la generación sustituida.
-        const abandonedVerifyToken = consumeOwnedVerifyToken();
-
-        // Invalida de inmediato cualquier verificación previa, incluso si había una petición en curso.
         const gen = beginNewLinkGeneration();
-        const reusedAbandonedToken = evaluateIncomingLocation(
-          gen,
-          rawHash,
-          rawSearch,
-          abandonedVerifyToken
-        );
-
-        if (abandonedVerifyToken && !reusedAbandonedToken) {
-          void revokeSessionBestEffort(abandonedVerifyToken);
-        }
+        evaluateInitialLocation(gen, rawHash, rawSearch);
       }
 
       if (typeof window.addEventListener === 'function') {
-        window.addEventListener('hashchange', function (event) {
+        const handleSubsequentNavigation = function () {
           if (isScrubbingLocation) return;
-          const currentHref = typeof window.location.href === 'string' ? window.location.href : '';
-          const eventNewUrl =
-            event && typeof event.newURL === 'string' && event.newURL ? event.newURL : '';
-          if (eventNewUrl) {
-            if (eventNewUrl !== currentHref) {
-              if (eventNewUrl.indexOf('#') !== -1 && currentHref.indexOf('#') === -1) {
-                scrubbedCurrentLocation = false;
-              }
-              return;
-            }
-            if (
-              scrubbedCurrentLocation &&
-              !window.location.hash &&
-              !window.location.search &&
-              currentHref.indexOf('#') === -1
-            ) {
-              return;
-            }
-          }
-          processIncomingLocation();
-        });
+          invalidateForSubsequentNavigation();
+        };
+        window.addEventListener('hashchange', handleSubsequentNavigation);
+        window.addEventListener('popstate', handleSubsequentNavigation);
       }
 
-      processIncomingLocation();
+      processInitialLocation();
     })();
   </script>
 </body>
