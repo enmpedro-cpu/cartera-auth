@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ytMzXJZIjO1n7PPXWGtVTvGSG3krfooNerae/IVXCL0='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-TQ9xk/hK0wODDBmtTNTjHVyQcLDI5QmkKsM7C0D/uco='; style-src 'unsafe-inline'; img-src 'self'; connect-src https://tkokxbriesuclbxnjtbh.supabase.co; form-action 'none'; base-uri 'none'">
   <title>Mi Cartera Financiera (ENTORNO STAGING) — Confirmación de Registro</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
@@ -126,6 +126,7 @@
       let isScrubbingLocation = false;
       let expectedCurrentHref = '';
       let initialHistoryLength = null;
+      let inObservedPushStateDepth = 0;
       let externalUrlTransitionDetected = false;
       let navigationInvalidated = false;
       let hasTerminalOutcome = false;
@@ -286,6 +287,11 @@
         return true;
       }
 
+      function didRealUrlChangeFromExpected() {
+        const currentHref = typeof window.location.href === 'string' ? window.location.href : '';
+        return currentHref !== expectedCurrentHref || !isLocationClean();
+      }
+
       function installMonotonicHistoryMethodTrap(historyTarget, methodName) {
         if (!historyTarget) return;
         try {
@@ -304,9 +310,41 @@
             if (isScrubbingLocation) {
               return origFn.apply(this, arguments);
             }
-            const result = origFn.apply(this, arguments);
-            externalUrlTransitionDetected = true;
-            invalidateForSubsequentNavigation();
+            const hadUrlChangeBefore = didRealUrlChangeFromExpected();
+            const lenBefore =
+              window.history && typeof window.history.length === 'number'
+                ? window.history.length
+                : null;
+            if (methodName === 'pushState') {
+              inObservedPushStateDepth += 1;
+            }
+            let result;
+            try {
+              result = origFn.apply(this, arguments);
+              if (
+                hadUrlChangeBefore ||
+                externalUrlTransitionDetected ||
+                didRealUrlChangeFromExpected()
+              ) {
+                externalUrlTransitionDetected = true;
+                invalidateForSubsequentNavigation();
+              } else if (
+                methodName === 'pushState' &&
+                initialHistoryLength !== null &&
+                lenBefore !== null &&
+                lenBefore === initialHistoryLength &&
+                window.history &&
+                typeof window.history.length === 'number' &&
+                window.history.length >= 1 &&
+                window.history.length <= lenBefore + 1
+              ) {
+                initialHistoryLength = window.history.length;
+              }
+            } finally {
+              if (methodName === 'pushState') {
+                inObservedPushStateDepth -= 1;
+              }
+            }
             return result;
           };
         } catch (_err) {}
@@ -331,8 +369,10 @@
           try {
             window.navigation.addEventListener('currententrychange', function () {
               if (isScrubbingLocation) return;
-              externalUrlTransitionDetected = true;
-              invalidateForSubsequentNavigation();
+              if (externalUrlTransitionDetected || didRealUrlChangeFromExpected()) {
+                externalUrlTransitionDetected = true;
+                invalidateForSubsequentNavigation();
+              }
             });
           } catch (_err) {}
           try {
@@ -344,12 +384,27 @@
               ) {
                 return;
               }
+              const destUrl =
+                navEvent &&
+                navEvent.destination &&
+                typeof navEvent.destination.url === 'string'
+                  ? navEvent.destination.url
+                  : null;
+              const changedAtDispatch =
+                didRealUrlChangeFromExpected() ||
+                (destUrl !== null && destUrl !== expectedCurrentHref);
               Promise.resolve().then(function () {
                 if (isScrubbingLocation || (navEvent && navEvent.defaultPrevented)) {
                   return;
                 }
-                externalUrlTransitionDetected = true;
-                invalidateForSubsequentNavigation();
+                if (
+                  changedAtDispatch ||
+                  externalUrlTransitionDetected ||
+                  didRealUrlChangeFromExpected()
+                ) {
+                  externalUrlTransitionDetected = true;
+                  invalidateForSubsequentNavigation();
+                }
               });
             });
           } catch (_err) {}
@@ -368,6 +423,7 @@
           return true;
         }
         if (
+          inObservedPushStateDepth === 0 &&
           initialHistoryLength !== null &&
           window.history &&
           typeof window.history.length === 'number' &&
@@ -495,6 +551,10 @@
         }
       }
 
+      // Decisión de diseño auditada (F-02 [C]): si hasTerminalOutcome ya es true (incluida una
+      // confirmación completada), restaurar desde BFCache puede conservar el panel informativo
+      // estático sin riesgo, pues las credenciales ya fueron limpiadas, los botones interactivos
+      // permanecen ocultos/deshabilitados y la revocación best-effort ya fue despachada.
       function invalidatePendingOperationOnPageLeave() {
         const abandonedSessionToken = consumeOwnedSessionToken();
         beginNewLinkGeneration();

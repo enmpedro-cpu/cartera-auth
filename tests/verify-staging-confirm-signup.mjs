@@ -114,10 +114,22 @@ function createVmHarness({
 
   const emitNavigationApiEvent = (navInit = {}) => {
     if (!enableNavigationApi) return;
+    const defaultDestination = navInit.omitDestination
+      ? undefined
+      : {
+          url: locHref,
+          sameDocument: navInit.sameDocument !== false,
+        };
+    const eventObj = {
+      type: 'navigate',
+      defaultPrevented: false,
+      ...(defaultDestination ? { destination: defaultDestination } : {}),
+      ...navInit,
+    };
     for (const fn of navigationListeners.get('navigate') || []) {
-      fn({ type: 'navigate', defaultPrevented: false, ...navInit });
+      fn(eventObj);
     }
-    if (emitCurrentEntryChange && !navInit.defaultPrevented && navInit.sameDocument !== false) {
+    if (emitCurrentEntryChange && !eventObj.defaultPrevented && navInit.sameDocument !== false) {
       for (const fn of navigationListeners.get('currententrychange') || []) {
         fn({ type: 'currententrychange' });
       }
@@ -141,6 +153,15 @@ function createVmHarness({
     hash: { configurable: false, enumerable: true, get: () => locHash },
   });
 
+  const resolveHistoryUrl = (newUrl) => {
+    const resolved =
+      newUrl == null || newUrl === '' ? new URL(locHref) : new URL(String(newUrl), locHref);
+    if (resolved.origin !== locOrigin) {
+      throw new Error('SecurityError: cross-origin History URL');
+    }
+    return resolved;
+  };
+
   const historyObj = {
     get length() {
       return historyLength;
@@ -149,7 +170,7 @@ function createVmHarness({
       if (throwOnPushState) {
         throw new Error('Simulated SecurityError in pushState');
       }
-      const resolved = new URL(newUrl, locOrigin);
+      const resolved = resolveHistoryUrl(newUrl);
       locPathname = resolved.pathname;
       locSearch = resolved.search;
       locHash = resolved.hash;
@@ -162,7 +183,7 @@ function createVmHarness({
         throw new Error('Simulated SecurityError in replaceState');
       }
       replaceStateCalls.push({ state, title, newUrl });
-      const resolved = new URL(newUrl, locOrigin);
+      const resolved = resolveHistoryUrl(newUrl);
       locPathname = resolved.pathname;
       locSearch = resolved.search;
       locHash = resolved.hash;
@@ -325,12 +346,15 @@ function createVmHarness({
         fn({ type: 'popstate' });
       }
     },
-    simulateNavigationCommit(newUrl) {
-      const resolved = new URL(newUrl, locOrigin);
+    simulateNavigationCommit(newUrl, navInit = {}) {
+      const resolved = new URL(newUrl, locHref);
       locPathname = resolved.pathname;
       locSearch = resolved.search;
       locHash = resolved.hash;
       locHref = resolved.href;
+      emitNavigationApiEvent(navInit);
+    },
+    simulateSameUrlNavigationEvent() {
       emitNavigationApiEvent();
     },
     triggerPageHide() {
@@ -929,6 +953,96 @@ await runTest('4. [Single-Link Invalidation & Implicit Revocation] Pending GET /
     await flushMicrotasks(4);
     assert.equal(hRejectedPush.elements.confirmedPanel.style.display, 'block');
     assert.deepEqual(logoutsRejectedPush, [`Bearer ${jwtRejectedPush}`]);
+  }
+
+  // [Codex Materiality F-01 Negative Non-Invalidation]:
+  // Same-URL history.replaceState, history.pushState, and currententrychange/navigate (with & without Navigation API)
+  // MUST NOT cancel a valid pending confirmation link, and #confirmBtn MUST still redeem & confirm!
+  for (const enableNav of [false, true]) {
+    const jwtSameUrl = makeValidStagingJwt({ sub, jti: `same_url_nav_${enableNav}` });
+    const sameUrlHash = 'same_url_token_hash_0123456789ab';
+    const sameUrlLogouts = [];
+
+    const hSameUrl = createVmHarness({
+      url: `https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html?token_hash=${sameUrlHash}&type=signup`,
+      enableNavigationApi: enableNav,
+      emitCurrentEntryChange: true,
+      fetchHandler: async (url, opts) => {
+        if (url === `${STAGING_ORIGIN}/auth/v1/verify`) {
+          const body = JSON.parse(opts.body);
+          assert.equal(body.token_hash, sameUrlHash);
+          return jsonResponse(200, {
+            access_token: jwtSameUrl,
+            token_type: 'bearer',
+            user: {
+              id: sub,
+              aud: 'authenticated',
+              role: 'authenticated',
+              email_confirmed_at: '2026-12-04T10:00:00Z',
+            },
+          });
+        }
+        if (url === `${STAGING_ORIGIN}/auth/v1/logout?scope=local`) {
+          sameUrlLogouts.push(opts.headers.Authorization);
+          return jsonResponse(204, {});
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    await flushMicrotasks(2);
+    const cleanHref = 'https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html';
+    assert.equal(hSameUrl.locationObj.href, cleanHref);
+
+    // 1) replaceState with state object and explicit same URL + omitted URL
+    hSameUrl.windowObj.history.replaceState({ marker: true }, '', hSameUrl.locationObj.href);
+    hSameUrl.windowObj.history.replaceState({ marker2: true }, '');
+    // 2) pushState with state object and same URL (increments history.length by +1)
+    hSameUrl.windowObj.history.pushState({ step: 2 }, '', hSameUrl.locationObj.href);
+    // 3) currententrychange / navigate with same URL
+    hSameUrl.simulateSameUrlNavigationEvent();
+    await flushMicrotasks(4);
+
+    assert.equal(hSameUrl.locationObj.href, cleanHref);
+    assert.equal(hSameUrl.elements.confirmActionPanel.style.display, 'block');
+    assert.equal(hSameUrl.elements.confirmBtn.disabled, false);
+    assert.equal(hSameUrl.elements.alertBox.style.display, 'none');
+
+    // Clicking #confirmBtn still redeems token_hash and confirms successfully
+    await hSameUrl.elements.confirmBtn.click();
+    await flushMicrotasks(6);
+    assert.equal(hSameUrl.elements.confirmedPanel.style.display, 'block');
+    assert.match(hSameUrl.elements.alertBox.className, /alert-success/);
+    assert.deepEqual(sameUrlLogouts, [`Bearer ${jwtSameUrl}`]);
+  }
+
+  // [Codex Materiality F-01 Positive Irreversible Invalidation on Real Change + Immediate Restore]:
+  // If pushState or navigate changes to a different URL (?x=1) and immediately restores cleanHref,
+  // monotonic transition tracking keeps the flow irreversibly invalidated!
+  for (const modeName of ['push_then_restore', 'navigate_event_then_restore']) {
+    const hIrreversible = createVmHarness({
+      url: 'https://enmpedro-cpu.github.io/cartera-auth/staging/confirm-signup.html?token_hash=irrev_hash_0123456789abcdef&type=signup',
+      enableNavigationApi: modeName === 'navigate_event_then_restore',
+      emitCurrentEntryChange: false,
+    });
+    await flushMicrotasks(2);
+    const cleanHref = hIrreversible.locationObj.href;
+
+    if (modeName === 'push_then_restore') {
+      hIrreversible.windowObj.history.pushState(null, '', `${cleanHref}?x=1`);
+      hIrreversible.windowObj.history.replaceState(null, '', cleanHref);
+    } else {
+      hIrreversible.simulateNavigationCommit(`${cleanHref}?x=1`);
+      hIrreversible.simulateNavigationCommit(cleanHref);
+      await Promise.resolve();
+    }
+
+    assert.equal(hIrreversible.locationObj.href, cleanHref);
+    assert.equal(hIrreversible.elements.confirmActionPanel.style.display, 'none');
+    assert.equal(hIrreversible.elements.confirmBtn.disabled, true);
+    assert.equal(hIrreversible.elements.confirmedPanel.style.display, 'none');
+    assert.match(hIrreversible.elements.alertBox.className, /alert-error/);
+    await hIrreversible.elements.confirmBtn.click();
+    assert.equal(hIrreversible.fetchCalls.length, 0);
   }
 });
 
@@ -2382,9 +2496,55 @@ if (process.argv.includes('--browser')) {
       assert.equal(mobileConfirmedMetrics.cspViolations, 0);
       assert.equal(sawRefererOnCrossOrigin, false, 'Cross-origin STAGING requests must omit Referer');
 
+      // Browser Check 6b (Codex Materiality F-01 in real Chromium):
+      // Same-URL history.replaceState & history.pushState keep #confirmBtn active and confirm successfully
+      await send('Emulation.clearDeviceMetricsOverride');
+      await send('Page.navigate', { url: 'about:blank' });
+      await waitExpr(`window.location.href === 'about:blank'`);
+      mode = 'valid_verify_email';
+      browserLogoutAuthHeaders.length = 0;
+      await send('Page.navigate', {
+        url: `${baseUrl}/staging/confirm-signup.html?token_hash=abcdef0123456789abcdef0123456789&type=signup`,
+      });
+      await waitExpr(`!document.getElementById('confirmBtn').disabled`);
+      await send('Runtime.evaluate', {
+        expression: `
+          window.history.replaceState({ scrollY: 120 }, '', window.location.href);
+          window.history.pushState({ step: 1 }, '', window.location.href);
+        `,
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      const afterSameUrlHistory = await waitExpr(`({
+        href: window.location.href,
+        btnDisabled: document.getElementById('confirmBtn').disabled,
+        actionDisplay: getComputedStyle(document.getElementById('confirmActionPanel')).display,
+        alertDisplay: getComputedStyle(document.getElementById('alertBox')).display
+      })`);
+      assert.equal(afterSameUrlHistory.href, `${baseUrl}/staging/confirm-signup.html`);
+      assert.equal(afterSameUrlHistory.btnDisabled, false);
+      assert.equal(afterSameUrlHistory.actionDisplay, 'block');
+      assert.equal(afterSameUrlHistory.alertDisplay, 'none');
+
+      await send('Runtime.evaluate', {
+        expression: `document.getElementById('confirmBtn').click()`,
+      });
+      const sameUrlConfirmed = await waitExpr(`(() => {
+        const panel = document.getElementById('confirmedPanel');
+        if (!panel || getComputedStyle(panel).display !== 'block') return null;
+        return {
+          alertText: document.getElementById('alertBox').textContent,
+          cspViolations: window.__cspViolations.length
+        };
+      })()`);
+      assert.equal(
+        sameUrlConfirmed.alertText,
+        'Correo electrónico confirmado con éxito en STAGING.'
+      );
+      assert.equal(sameUrlConfirmed.cspViolations, 0);
+      assert.deepEqual(browserLogoutAuthHeaders, [`Bearer ${verifyJwt}`]);
+
       // Browser Check 7 (Codex BFCache F-02 in real Chromium): ?token_hash -> navigate to /away.html -> Back navigation
       // Disable CDP Fetch interception during local 127.0.0.1 navigation so Chromium's native BFCache can freeze & restore the page
-      await send('Emulation.clearDeviceMetricsOverride');
       await send('Fetch.disable');
       await send('Page.navigate', { url: 'about:blank' });
       await waitExpr(`window.location.href === 'about:blank'`);
